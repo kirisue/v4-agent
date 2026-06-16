@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.egg-info/
+dist/
+build/
+
+# 运行时生成
+v4_agent_config.json
+v4_agent_history.json
+.rag_index.json
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# 日志
+*.log
+
+# 虚拟环境
+venv/
+.venv/
+env/
+
+# Claude Code 本地配置
+.claude/

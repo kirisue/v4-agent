@@ -1,0 +1,2518 @@
+"""
+v4_agent_gui.py — DeepSeek V4 Agent GUI 聊天窗口
+基于 tkinter，零额外依赖。支持 API Key 保存、多轮对话、工具调用可视化。
+"""
+
+import json
+import os
+import ast
+import queue
+import threading
+import tkinter as tk
+from tkinter import ttk
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from openai import OpenAI
+
+# ── 安全白名单：文件读写仅允许在此目录内操作 ──
+ALLOWED_ROOT = os.path.dirname(os.path.abspath(__file__))
+
+# ═════════════════════════════════════════════════════════════════════
+# 操作确认系统（双向通信：后台线程 ↔ GUI）
+# ═════════════════════════════════════════════════════════════════════
+
+# 需要用户确认的敏感工具
+SENSITIVE_TOOLS = {"execute_shell", "save_to_file", "web_fetch"}
+
+# 线程通信：后台线程等待 GUI 用户确认
+_permission_events = {}   # {perm_id: threading.Event}
+_permission_results = {}   # {perm_id: "approve"|"deny"|"approve_all"}
+_auto_approve = False      # "同意全部" 后自动放行
+
+
+def _request_permission(tool_name: str, tool_args: dict, msg_queue) -> bool:
+    """请求用户确认敏感操作。阻塞后台线程直到 GUI 响应或超时。
+
+    Returns:
+        True  → 同意执行
+        False → 拒绝执行
+    """
+    global _auto_approve
+
+    if tool_name not in SENSITIVE_TOOLS:
+        return True  # 非敏感工具直接放行
+
+    if _auto_approve:
+        return True  # 已开启"同意全部"
+
+    perm_id = f"{tool_name}_{threading.get_ident()}_{len(_permission_events)}"
+    event = threading.Event()
+    _permission_events[perm_id] = event
+
+    # 向 GUI 发送确认请求
+    summary = _format_args_summary(tool_name, tool_args)
+    msg_queue.put({
+        "type": "confirm_request",
+        "id": perm_id,
+        "tool": tool_name,
+        "summary": summary,
+    })
+
+    # 等待 GUI 响应（最长 120 秒）
+    responded = event.wait(timeout=120)
+    result = _permission_results.pop(perm_id, "deny")
+    _permission_events.pop(perm_id, None)
+
+    if not responded:
+        msg_queue.put({"type": "system", "content": "⏰ 确认超时，操作已自动拒绝。"})
+        return False
+
+    if result == "approve_all":
+        _auto_approve = True
+        msg_queue.put({"type": "system", "content": "✅ 已开启「同意全部」模式，后续敏感操作将自动放行。"})
+        return True
+
+    return result == "approve"
+
+
+def _resolve_permission(perm_id: str, result: str):
+    """GUI 调用：解析确认请求。"""
+    _permission_results[perm_id] = result
+    event = _permission_events.get(perm_id)
+    if event:
+        event.set()
+
+
+def _format_args_summary(tool_name: str, args: dict) -> str:
+    """格式化工具参数为可读摘要。"""
+    if tool_name == "execute_shell":
+        return f"💻 执行命令:\n   {args.get('command', '?')}"
+    elif tool_name == "save_to_file":
+        return f"💾 写入文件:\n   {args.get('file_path', '?')}\n   内容长度: {len(args.get('content', ''))} 字符"
+    elif tool_name == "web_fetch":
+        return f"🌐 抓取网页:\n   {args.get('url', '?')}"
+    return f"🔧 {tool_name}: {json.dumps(args, ensure_ascii=False)}"
+
+
+def _validate_safe_path(file_path: str) -> str | None:
+    """校验路径是否在 ALLOWED_ROOT 内。Windows 下忽略大小写差异。
+
+    返回解析后的绝对路径（成功）或错误字符串（失败）。
+    """
+    if not file_path or not file_path.strip():
+        return "错误: 文件路径不能为空。"
+    abs_path = os.path.realpath(file_path.strip())
+    safe_root = os.path.realpath(ALLOWED_ROOT)
+    # Windows 路径不区分大小写，normcase 统一为小写比较
+    if not os.path.normcase(abs_path).startswith(os.path.normcase(safe_root)):
+        return "错误: 拒绝访问！出于安全考虑，该工具仅允许操作指定的工作目录。"
+    return abs_path
+
+# =====================================================================
+# 配置管理
+# =====================================================================
+
+CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "v4_agent_config.json")
+HISTORY_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "v4_agent_history.json")
+
+
+def load_history():
+    """加载上次会话的对话历史，自动修复孤儿 tool_calls。"""
+    if os.path.exists(HISTORY_PATH):
+        try:
+            with open(HISTORY_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, list):
+                    return _repair_history(data[-50:])
+        except Exception:
+            pass
+    return []
+
+
+def _repair_history(history: list) -> list:
+    """扫描历史记录，为所有孤儿 tool_calls 补全 tool 响应消息。
+
+    遍历每条 assistant 消息：若含 tool_calls 但后续无对应 tool 响应，
+    则插入一条占位 tool 消息，确保 API 不会因为不完整状态报 400。
+    """
+    repaired = []
+    for i, msg in enumerate(history):
+        repaired.append(msg)
+        if msg.get("role") == "assistant" and msg.get("tool_calls"):
+            for tc in msg["tool_calls"]:
+                tc_id = tc.get("id", "")
+                # 检查后续是否有匹配的 tool 响应
+                has_response = any(
+                    m.get("role") == "tool" and m.get("tool_call_id") == tc_id
+                    for m in history[i+1:]
+                )
+                if not has_response:
+                    repaired.append({
+                        "role": "tool",
+                        "tool_call_id": tc_id,
+                        "content": "(历史遗留 — 此工具调用结果已丢失)",
+                    })
+    return repaired
+
+
+def save_history(history: list):
+    """保存对话历史到本地 JSON（自动修复后存盘）。"""
+    try:
+        repaired = _repair_history(history[-100:])
+        with open(HISTORY_PATH, "w", encoding="utf-8") as f:
+            json.dump(repaired, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass  # 静默失败，不影响主流程
+
+# ── Provider 预设表 ──
+PROVIDERS = {
+    "deepseek": {
+        "name": "DeepSeek",
+        "base_url": "https://api.deepseek.com",
+        "models": ["deepseek-v4-pro", "deepseek-v4-flash"],
+        "extra_headers": {},
+        "supports_stream_usage": True,
+    },
+    "openai": {
+        "name": "OpenAI",
+        "base_url": "https://api.openai.com/v1",
+        "models": ["gpt-4o", "gpt-4o-mini", "gpt-4.1"],
+        "extra_headers": {},
+        "supports_stream_usage": True,
+    },
+    "openrouter": {
+        "name": "OpenRouter",
+        "base_url": "https://openrouter.ai/api/v1",
+        "models": [
+            "anthropic/claude-sonnet-4-20250514",
+            "google/gemini-2.5-pro",
+            "meta-llama/llama-4-maverick",
+        ],
+        "extra_headers": {
+            "HTTP-Referer": "http://localhost",
+            "X-Title": "v4_agent_gui",
+        },
+        "supports_stream_usage": False,  # OpenRouter 不在流中返回 usage
+    },
+    "ollama": {
+        "name": "Ollama (本地)",
+        "base_url": "http://localhost:11434/v1",
+        "models": [],
+        "extra_headers": {},
+        "supports_stream_usage": False,
+    },
+    "custom": {
+        "name": "自定义",
+        "base_url": "",
+        "models": [],
+        "extra_headers": {},
+        "supports_stream_usage": False,
+    },
+}
+
+
+def load_config():
+    """加载保存的配置。"""
+    if os.path.exists(CONFIG_PATH):
+        try:
+            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+                # 兼容旧配置（无 provider 字段时默认 deepseek）
+                cfg.setdefault("provider", "deepseek")
+                cfg.setdefault("custom_base_url", "")
+                return cfg
+        except Exception as e:
+            print(f"加载配置文件失败: {e}，使用默认配置。")
+    return {"api_key": "", "model": "deepseek-v4-pro", "provider": "deepseek", "custom_base_url": ""}
+
+
+def save_config(api_key, model, provider="deepseek", custom_base_url=""):
+    """保存配置到本地 JSON 文件。"""
+    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+        json.dump({
+            "api_key": api_key,
+            "model": model,
+            "provider": provider,
+            "custom_base_url": custom_base_url,
+        }, f, ensure_ascii=False, indent=2)
+
+
+def discover_tools(tools_dir: str = "") -> list:
+    """动态扫描 tools/ 目录，自动注册符合接口的 Python 工具文件。
+
+    每个工具文件需包含:
+      - run(**kwargs) -> str  : 工具执行函数
+      - TOOL_SCHEMA: dict    : OpenAI function calling schema
+      - TOOL_NAME: str       : 工具名称（可选，默认用文件名）
+    返回 (AGENT_TOOLS 条目, TOOL_FUNCTION_MAP 条目) 的列表。
+    """
+    import importlib.util
+    if not tools_dir:
+        tools_dir = os.path.join(ALLOWED_ROOT, "tools")
+    if not os.path.isdir(tools_dir):
+        return []
+
+    discovered = []
+    for fname in sorted(os.listdir(tools_dir)):
+        if not fname.endswith(".py") or fname.startswith("_"):
+            continue
+        fpath = os.path.join(tools_dir, fname)
+        try:
+            spec = importlib.util.spec_from_file_location(fname[:-3], fpath)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+
+            if not (hasattr(mod, "run") and hasattr(mod, "TOOL_SCHEMA")):
+                continue
+
+            name = getattr(mod, "TOOL_NAME", fname[:-3])
+            schema = {
+                "type": "function",
+                "function": {
+                    "name": name,
+                    **mod.TOOL_SCHEMA,
+                },
+            }
+            discovered.append((schema, name, mod.run))
+        except Exception as e:
+            print(f"[工具发现] 跳过 '{fname}': {e}")
+
+    return discovered
+
+
+def get_base_url(provider: str, custom_url: str = "") -> str:
+    """根据 provider 键名获取对应的 API base_url。"""
+    if provider == "custom":
+        return custom_url or "http://localhost:11434/v1"
+    return PROVIDERS.get(provider, PROVIDERS["deepseek"])["base_url"]
+
+
+# =====================================================================
+# 工具定义（与 CLI 版保持一致）
+# =====================================================================
+
+def get_current_weather(city: str) -> str:
+    """
+    查询城市实时天气（数据来源：wttr.in，免费无需 API Key）。
+    使用标准库 urllib，零额外依赖，超时 10 秒。
+    """
+    import urllib.request
+    import urllib.error
+
+    if not city or not city.strip():
+        return "错误: 城市名不能为空。"
+
+    city_encoded = urllib.request.quote(city.strip())
+    url = f"https://wttr.in/{city_encoded}?format=%l:+%c+%t+%h+%w&lang=zh"
+
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "curl/8.0"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            raw = resp.read().decode("utf-8", errors="replace").strip()
+        if not raw or "Unknown location" in raw:
+            return f"错误: 未找到城市 '{city}' 的天气信息，请检查城市名拼写。"
+        return f"{city}: {raw}"
+    except urllib.error.URLError as e:
+        return f"错误: 无法连接到天气服务 — {e.reason}"
+    except Exception as e:
+        return f"查询天气失败: {e}"
+
+
+def execute_python_calc(expression: str) -> str:
+    try:
+        tree = ast.parse(expression, mode="eval")
+        result = _safe_eval(tree.body)
+        return f"{expression} = {result}"
+    except Exception as e:
+        return f"计算出错: {e}"
+
+
+def _safe_eval(node):
+    import operator
+    BINOPS = {
+        ast.Add: operator.add, ast.Sub: operator.sub,
+        ast.Mult: operator.mul, ast.Div: operator.truediv,
+        ast.Pow: operator.pow, ast.FloorDiv: operator.floordiv,
+        ast.Mod: operator.mod,
+    }
+    UNOPS = {ast.UAdd: operator.pos, ast.USub: operator.neg}
+
+    if isinstance(node, ast.Expression):
+        return _safe_eval(node.body)
+    if isinstance(node, ast.Constant):
+        return node.value
+    if isinstance(node, ast.BinOp):
+        left, right = _safe_eval(node.left), _safe_eval(node.right)
+        op = type(node.op)
+        # ── 防止幂运算 DoS：限制指数和底数大小 ──
+        if op is ast.Pow:
+            if isinstance(right, (int, float)) and (right > 1000 or right < -1000):
+                raise ValueError(f"指数绝对值过大 ({right})，最大允许 1000")
+            if isinstance(left, (int, float)) and isinstance(right, int) and abs(left) > 100 and right > 100:
+                raise ValueError(f"底数和指数均过大 ({left}**{right})，可能溢出")
+        if op not in BINOPS:
+            raise ValueError(f"不支持的运算符: {op.__name__}")
+        return BINOPS[op](left, right)
+    if isinstance(node, ast.UnaryOp):
+        operand = _safe_eval(node.operand)
+        op = type(node.op)
+        if op not in UNOPS:
+            raise ValueError(f"不支持的一元运算符: {op.__name__}")
+        return UNOPS[op](operand)
+    raise ValueError(f"不支持的表达式类型: {type(node).__name__}")
+
+
+def read_local_file(file_path: str) -> str:
+    """
+    读取本地文件内容。
+    以 UTF-8 编码尝试读取指定文件，返回文件完整内容。
+    如果文件不存在、无法读取或编码错误，返回具体错误信息。
+    """
+    abs_path = _validate_safe_path(file_path)
+    if isinstance(abs_path, str) and abs_path.startswith("错误"):
+        return abs_path
+    try:
+        with open(abs_path, "r", encoding="utf-8") as f:
+            content = f.read()
+        return content if content else "(文件为空)"
+    except FileNotFoundError:
+        return f"错误: 文件不存在 — '{file_path}'"
+    except PermissionError:
+        return f"错误: 没有读取权限 — '{file_path}'"
+    except UnicodeDecodeError as e:
+        return f"错误: 文件编码问题（非 UTF-8）— {e}"
+    except IsADirectoryError:
+        return f"错误: 路径是目录而非文件 — '{file_path}'"
+    except Exception as e:
+        return f"读取文件失败: {e}"
+
+
+def save_to_file(file_path: str, content: str, mode: str = "w") -> str:
+    """
+    将文本内容保存到本地文件。
+    默认为覆盖写入（'w'），也可指定追加模式（'a'）。
+    返回操作结果描述。
+    """
+    abs_path = _validate_safe_path(file_path)
+    if abs_path.startswith("错误"):
+        return abs_path
+    if mode not in ("w", "a"):
+        return f"错误: 不支持的写入模式 '{mode}'（仅支持 'w' 覆盖 或 'a' 追加）。"
+    try:
+        with open(abs_path, mode, encoding="utf-8") as f:
+            f.write(content)
+        action = "覆盖写入" if mode == "w" else "追加写入"
+        return f"文件保存成功: '{file_path}'（{action}，{len(content)} 字符）"
+    except PermissionError:
+        return f"错误: 没有写入权限 — '{file_path}'"
+    except IsADirectoryError:
+        return f"错误: 路径是目录而非文件 — '{file_path}'"
+    except Exception as e:
+        return f"保存文件失败: {e}"
+
+
+def list_local_directory(dir_path: str = "") -> str:
+    """
+    列出本地目录的内容（文件和子目录）。
+    如果未指定路径，默认列出工作根目录。
+    仅允许操作 ALLOWED_ROOT 目录内的路径。
+
+    返回格式化的目录清单，目录优先显示并标注 📁，文件标注 📄。
+    """
+    # ── 默认路径处理 ──
+    if not dir_path or not dir_path.strip():
+        abs_path = os.path.realpath(ALLOWED_ROOT)
+    else:
+        abs_path = _validate_safe_path(dir_path)
+        if abs_path.startswith("错误"):
+            return abs_path
+
+    # ── 尝试列出目录 ──
+    try:
+        items = os.listdir(abs_path)
+    except FileNotFoundError:
+        return f"错误: 目录不存在 — '{dir_path}'"
+    except NotADirectoryError:
+        return f"错误: 路径不是目录 — '{dir_path}'"
+    except PermissionError:
+        return f"错误: 没有访问权限 — '{dir_path}'"
+    except Exception as e:
+        return f"列出目录失败: {e}"
+
+    if not items:
+        return f"[目录内容] '{dir_path}' 是空目录，没有任何文件或子文件夹。"
+
+    # ── 分类并排序：目录优先，同类按字母忽略大小写排序 ──
+    dirs = []
+    files = []
+    for item in items:
+        full_path = os.path.join(abs_path, item)
+        if os.path.isdir(full_path):
+            dirs.append(item)
+        else:
+            files.append(item)
+
+    dirs.sort(key=str.lower)
+    files.sort(key=str.lower)
+
+    # ── 格式化输出 ──
+    total = len(items)
+    lines = [f"[目录内容] '{dir_path}' 包含 {total} 个项目：", ""]
+    if dirs:
+        lines.append(f"📁 目录 ({len(dirs)} 个)：")
+        for d in dirs:
+            lines.append(f"   📁 {d}/")
+        lines.append("")
+    if files:
+        lines.append(f"📄 文件 ({len(files)} 个)：")
+        for f in files:
+            lines.append(f"   📄 {f}")
+
+    return "\n".join(lines)
+
+
+# ═════════════════════════════════════════════════════════════════════
+# Phase 5 新工具
+# ═════════════════════════════════════════════════════════════════════
+
+def web_fetch(url: str) -> str:
+    """
+    抓取指定 URL 的网页内容并提取纯文本。
+    使用标准库 urllib，零额外依赖。
+    仅允许 http/https 协议，响应大小限制 512KB，超时 15 秒。
+    """
+    import urllib.request
+    import urllib.error
+
+    if not url or not url.strip():
+        return "错误: URL 不能为空。"
+
+    url = url.strip()
+    if not (url.startswith("http://") or url.startswith("https://")):
+        return "错误: 仅支持 http:// 和 https:// 协议的 URL。"
+
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; Agent/1.0)"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            # 检查 Content-Type，跳过非文本内容
+            ct = resp.headers.get("Content-Type", "")
+            if "text" not in ct and "html" not in ct and "xml" not in ct and "json" not in ct:
+                return f"错误: 不支持的内容类型 '{ct}'，仅处理文本/HTML/JSON。"
+
+            content_length = resp.headers.get("Content-Length")
+            if content_length and int(content_length) > 512 * 1024:
+                return f"错误: 响应过大（{int(content_length)//1024}KB），超过 512KB 限制。"
+
+            raw = resp.read(512 * 1024 + 1)
+            if len(raw) > 512 * 1024:
+                return "错误: 响应超过 512KB 限制，已截断。"
+
+            # 尝试解码
+            charset = "utf-8"
+            if "charset=" in ct:
+                try:
+                    charset = ct.split("charset=")[-1].split(";")[0].strip()
+                except Exception:
+                    pass
+
+            try:
+                text = raw.decode(charset, errors="replace")
+            except Exception:
+                text = raw.decode("utf-8", errors="replace")
+
+            # 简单 HTML → 纯文本：去掉 script/style 标签，提取 body 内容
+            import re
+            text = re.sub(r"<script[^>]*>.*?</script>", "", text, flags=re.DOTALL | re.IGNORECASE)
+            text = re.sub(r"<style[^>]*>.*?</style>", "", text, flags=re.DOTALL | re.IGNORECASE)
+            text = re.sub(r"<[^>]+>", " ", text)
+            text = re.sub(r"&nbsp;", " ", text)
+            text = re.sub(r"&amp;", "&", text)
+            text = re.sub(r"&lt;", "<", text)
+            text = re.sub(r"&gt;", ">", text)
+            text = re.sub(r"&quot;", '"', text)
+            text = re.sub(r"\s+", " ", text).strip()
+
+            if len(text) > 10000:
+                text = text[:10000] + f"\n\n... (内容已截断，原始长度 {len(text)} 字符)"
+            return text if text else "(页面无文本内容)"
+
+    except urllib.error.HTTPError as e:
+        return f"错误: HTTP {e.code} — {e.reason}"
+    except urllib.error.URLError as e:
+        return f"错误: 无法连接到 '{url}' — {e.reason}"
+    except Exception as e:
+        return f"抓取网页失败: {e}"
+
+
+def execute_shell(command: str) -> str:
+    """
+    在 ALLOWED_ROOT 目录内执行 Shell 命令。
+    使用 subprocess.run，超时 30 秒，输出限制 10000 字符。
+    仅允许白名单命令，禁止 rm -rf / format 等危险操作。
+    """
+    import subprocess
+
+    if not command or not command.strip():
+        return "错误: 命令不能为空。"
+
+    command = command.strip()
+
+    # ── 安全黑名单 ──
+    dangerous = [
+        "rm -rf /", "format", "del /f", "rd /s", "shutdown",
+        "reboot", "mkfs", "dd if=", ":(){ :|:& };:",  # fork bomb
+    ]
+    cmd_lower = command.lower()
+    for d in dangerous:
+        if d in cmd_lower:
+            return f"错误: 检测到危险命令模式 '{d}'，已拒绝执行。"
+
+    try:
+        result = subprocess.run(
+            command,
+            shell=True,
+            cwd=ALLOWED_ROOT,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            encoding="utf-8",
+            errors="replace",
+        )
+        output = result.stdout.strip()
+        stderr_out = result.stderr.strip()
+
+        if stderr_out:
+            output = f"{output}\n[stderr]\n{stderr_out}" if output else f"[stderr]\n{stderr_out}"
+
+        if not output:
+            output = f"(命令执行完毕，返回码: {result.returncode}，无输出)"
+
+        if len(output) > 10000:
+            output = output[:10000] + f"\n\n... (输出已截断，原始长度 {len(output)} 字符)"
+
+        return output
+    except subprocess.TimeoutExpired:
+        return "错误: 命令执行超时（30 秒），已终止。"
+    except FileNotFoundError:
+        return f"错误: 命令未找到 — '{command.split()[0]}'"
+    except Exception as e:
+        return f"执行命令失败: {e}"
+
+
+# ═════════════════════════════════════════════════════════════════════
+# RAG 本地知识库 — BM25 语义检索引擎（零外部依赖）
+# ═════════════════════════════════════════════════════════════════════
+
+class RAGIndex:
+    """BM25 倒排索引，纯 Python 实现，无需任何外部依赖。
+
+    索引粒度：文件级 + 段落级（~500 字符分块，50 字符重叠）。
+    支持增量更新、文件变更检测、索引持久化。
+    """
+    _instance = None  # 单例
+
+    def __new__(cls):
+        if cls._instance is None:
+            cls._instance = super().__new__(cls)
+            cls._instance._init()
+        return cls._instance
+
+    def _init(self):
+        self.index_path = os.path.join(ALLOWED_ROOT, ".rag_index.json")
+        self.chunks = []          # [{id, file, start, text}]
+        self.doc_freq = Counter() # word → document frequency
+        self.term_freq = []       # [{word: count}] per chunk
+        self.doc_lengths = []     # chunk lengths
+        self.avgdl = 0
+        self.file_mtimes = {}     # file → mtime for change detection
+        self._loaded = False
+
+    def _tokenize(self, text: str) -> list:
+        """中文+英文混合分词：中文按字符 2-gram，英文按空格。"""
+        import re
+        tokens = []
+        # 英文/数字词
+        for m in re.finditer(r"[a-zA-Z0-9_]+", text):
+            tokens.append(m.group().lower())
+        # 中文 2-gram（字符级）
+        chinese = re.sub(r"[a-zA-Z0-9_\s]+", "", text)
+        for i in range(len(chinese) - 1):
+            tokens.append(chinese[i:i+2])
+        # 单字符中文也保留
+        for c in chinese:
+            tokens.append(c)
+        return tokens
+
+    def _chunk_text(self, text: str, size: int = 500, overlap: int = 50) -> list:
+        """将文本切分为重叠的段落块。"""
+        if len(text) <= size:
+            return [text]
+        chunks = []
+        start = 0
+        while start < len(text):
+            end = min(start + size, len(text))
+            chunks.append(text[start:end])
+            start += size - overlap
+        return chunks
+
+    def _compute_bm25(self, query_tokens: list, k1: float = 1.5, b: float = 0.75) -> list:
+        """BM25 评分，返回 [(chunk_index, score), ...] 降序排列。"""
+        N = len(self.chunks)
+        if N == 0:
+            return []
+
+        scores = []
+        for idx in range(N):
+            score = 0.0
+            dl = self.doc_lengths[idx]
+            tf = self.term_freq[idx]
+            for token in set(query_tokens):
+                if token not in self.doc_freq:
+                    continue
+                df = self.doc_freq[token]
+                idf = math.log((N - df + 0.5) / (df + 0.5) + 1.0)
+                f = tf.get(token, 0)
+                if f == 0:
+                    continue
+                numerator = f * (k1 + 1.0)
+                denominator = f + k1 * (1.0 - b + b * dl / self.avgdl) if self.avgdl > 0 else f + k1
+                score += idf * numerator / denominator
+            if score > 0:
+                scores.append((idx, score))
+
+        scores.sort(key=lambda x: x[1], reverse=True)
+        return scores
+
+    def build(self, root_dir: str = "", force: bool = False) -> dict:
+        """扫描目录并构建/更新索引。返回统计信息。"""
+        if not root_dir:
+            root_dir = ALLOWED_ROOT
+
+        # 收集需要索引的文本文件
+        text_exts = {".py", ".md", ".txt", ".json", ".html", ".css", ".js",
+                     ".yaml", ".yml", ".cfg", ".ini", ".rst", ".xml", ".csv"}
+        files_to_index = []
+        for dirpath, _, filenames in os.walk(root_dir):
+            # 跳过隐藏目录和常见非代码目录
+            if any(skip in dirpath for skip in [".git", "__pycache__", "node_modules", ".venv", "venv", ".claude"]):
+                continue
+            for fname in filenames:
+                _, ext = os.path.splitext(fname)
+                if ext.lower() not in text_exts:
+                    continue
+                fpath = os.path.join(dirpath, fname)
+                # 跳过索引文件自身
+                if fpath == self.index_path:
+                    continue
+                try:
+                    mtime = os.path.getmtime(fpath)
+                    if not force and fpath in self.file_mtimes and self.file_mtimes[fpath] == mtime:
+                        continue  # 未修改，跳过
+                    self.file_mtimes[fpath] = mtime
+                    files_to_index.append(fpath)
+                except OSError:
+                    continue
+
+        if not files_to_index and self.chunks:
+            return {"indexed": 0, "total_chunks": len(self.chunks), "message": "索引已是最新"}
+
+        # 读取文件、分块、分词
+        new_chunks = []
+        for fpath in files_to_index:
+            try:
+                with open(fpath, "r", encoding="utf-8", errors="replace") as f:
+                    text = f.read()
+            except Exception:
+                continue
+
+            if not text.strip():
+                continue
+
+            rel_path = os.path.relpath(fpath, root_dir)
+            for chunk_text in self._chunk_text(text):
+                tokens = self._tokenize(chunk_text)
+                if len(tokens) < 3:
+                    continue
+                tf = Counter(tokens)
+                new_chunks.append({
+                    "file": rel_path,
+                    "text": chunk_text[:2000],  # 保存前 2000 字符
+                    "tokens": tokens,
+                    "tf": tf,
+                })
+
+        # 移除旧条目中的已变更文件
+        changed_files = set(files_to_index)
+        self.chunks = [c for c in self.chunks if c["file"] not in changed_files]
+        self.term_freq = [c["tf"] for c in self.chunks]
+        self.doc_lengths = [len(c["tokens"]) for c in self.chunks]
+
+        # 追加新条目
+        for nc in new_chunks:
+            self.chunks.append({"file": nc["file"], "text": nc["text"]})
+            self.term_freq.append(nc["tf"])
+            self.doc_lengths.append(len(nc["tokens"]))
+
+        # 重建文档频率
+        self.doc_freq.clear()
+        for tf in self.term_freq:
+            for token in tf:
+                self.doc_freq[token] += 1
+
+        self.avgdl = sum(self.doc_lengths) / len(self.chunks) if self.chunks else 0
+        self._save()
+        return {"indexed": len(new_chunks), "total_chunks": len(self.chunks), "message": "索引完成"}
+
+    def search(self, query: str, top_k: int = 5) -> str:
+        """BM25 搜索，返回格式化的结果文本。"""
+        if not self.chunks:
+            # 尝试加载已有索引
+            self._load()
+        if not self.chunks:
+            return "索引为空。请先使用 rag_build_index 构建索引。"
+
+        tokens = self._tokenize(query)
+        if not tokens:
+            return "查询词为空，请提供更具体的搜索内容。"
+
+        results = self._compute_bm25(tokens)[:top_k]
+        if not results:
+            return f"未找到与 '{query}' 相关的内容。尝试使用不同的关键词。"
+
+        lines = [f"📚 搜索 '{query}' 找到 {len(results)} 个相关结果：", ""]
+        for i, (idx, score) in enumerate(results, 1):
+            chunk = self.chunks[idx]
+            snippet = chunk["text"][:300].replace("\n", " ").strip()
+            lines.append(f"{i}. 📄 {chunk['file']}  (相关度: {score:.2f})")
+            lines.append(f"   {snippet}...")
+            lines.append("")
+        return "\n".join(lines)
+
+    def _save(self):
+        try:
+            data = {
+                "chunks": [{"file": c["file"], "text": c["text"]} for c in self.chunks],
+                "doc_freq": dict(self.doc_freq),
+                "term_freq": [dict(tf) for tf in self.term_freq],
+                "doc_lengths": self.doc_lengths,
+                "avgdl": self.avgdl,
+                "file_mtimes": self.file_mtimes,
+            }
+            with open(self.index_path, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False)
+        except Exception:
+            pass
+
+    def _load(self):
+        if self._loaded:
+            return
+        self._loaded = True
+        try:
+            if not os.path.exists(self.index_path):
+                return
+            with open(self.index_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            self.chunks = data.get("chunks", [])
+            self.doc_freq = Counter(data.get("doc_freq", {}))
+            self.term_freq = [Counter(tf) for tf in data.get("term_freq", [])]
+            self.doc_lengths = data.get("doc_lengths", [])
+            self.avgdl = data.get("avgdl", 0)
+            self.file_mtimes = data.get("file_mtimes", {})
+        except Exception:
+            pass
+
+
+def rag_search(query: str) -> str:
+    """
+    语义搜索本地知识库。使用 BM25 算法检索与查询最相关的文件片段。
+    适用于：查找代码实现、定位配置文件、搜索文档内容、理解项目结构。
+    如果索引为空，会自动提示先构建索引。
+    """
+    if not query or not query.strip():
+        return "错误: 搜索关键词不能为空。"
+    rag = RAGIndex()
+    return rag.search(query.strip())
+
+
+def rag_build_index() -> str:
+    """构建/更新本地知识库索引。扫描项目目录中的文本文件并建立 BM25 倒排索引。"""
+    rag = RAGIndex()
+    result = rag.build(force=True)
+    return f"✅ {result['message']}：索引了 {result['indexed']} 个新文件块，总计 {result['total_chunks']} 个块。"
+
+
+AGENT_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "get_current_weather",
+            "description": (
+                "查询指定城市的当前天气情况。"
+                "当用户询问某个城市的天气、气温、是否下雨、需要带伞等问题时，请调用此函数获取天气信息。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "city": {"type": "string", "description": "要查询天气的城市名称，例如：北京、上海、东京、纽约"}
+                },
+                "required": ["city"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "execute_python_calc",
+            "description": (
+                "安全执行数学表达式计算。"
+                "当用户提出数值计算、四则运算、幂运算、百分比计算等数学需求时，请调用此函数获取计算结果。"
+                "支持的运算包括：加法(+)、减法(-)、乘法(*)、除法(/)、幂运算(**)、整除(//)、取余(%)、及括号嵌套。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "expression": {"type": "string", "description": "数学表达式字符串，例如：'3 + 5 * 2'、'(10 - 3) ** 2'"}
+                },
+                "required": ["expression"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_local_file",
+            "description": (
+                "读取本地文件内容。"
+                "当用户要求审查代码、检查本地文件、阅读文档、分析项目文件时，"
+                "请调用此函数读取文件。支持任意文本文件（代码、文档、小说等）。"
+                "使用 UTF-8 编码读取。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "file_path": {
+                        "type": "string",
+                        "description": "要读取的本地文件完整路径，例如：'C:\\project\\main.py' 或 '/home/user/readme.md'",
+                    }
+                },
+                "required": ["file_path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "save_to_file",
+            "description": (
+                "将文本内容保存到本地文件。"
+                "当用户要求保存小说章节、代码审查报告、生成的文件、写小说并保存到本地时，"
+                "请调用此函数。默认为覆盖写入（'w'），也可追加（'a'）。"
+                "适用于：创作小说并保存、导出代码审查报告、保存用户指定的任意文本内容。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "file_path": {
+                        "type": "string",
+                        "description": "要写入的本地文件完整路径，例如：'C:\\novel\\chapter1.txt'",
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "要写入的完整文本内容",
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["w", "a"],
+                        "description": "写入模式：'w' 覆盖写入（默认），'a' 追加到文件末尾",
+                    },
+                },
+                "required": ["file_path", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_local_directory",
+            "description": (
+                "列出本地目录的内容（文件和子目录）。"
+                "当不知道具体文件名、需要探索项目结构、查找文件、"
+                "或了解某个目录下有哪些内容时，请优先调用此工具查看目录。"
+                "如果未指定路径参数，默认列出工作根目录。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "dir_path": {
+                        "type": "string",
+                        "description": "要列出内容的目录路径。留空则默认使用工作根目录。",
+                    },
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_fetch",
+            "description": (
+                "抓取指定 URL 的网页内容并提取纯文本。"
+                "当用户要求查询在线文档、阅读网页文章、获取最新信息、"
+                "查阅 API 文档或任何需要访问互联网内容时，请调用此工具。"
+                "仅支持 http/https 协议，自动去除 HTML 标签保留文本。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "要抓取的网页 URL，必须以 http:// 或 https:// 开头"},
+                },
+                "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "execute_shell",
+            "description": (
+                "在工作目录内执行 Shell 命令。"
+                "当用户要求运行脚本、查看 git 状态、安装依赖、执行测试、"
+                "编译代码或任何需要在终端中执行的操作时，请调用此工具。"
+                "命令在工作根目录下执行，超时 30 秒，输出限制 10000 字符。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string", "description": "要执行的 Shell 命令字符串"},
+                },
+                "required": ["command"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "rag_search",
+            "description": (
+                "语义搜索本地知识库。根据关键词或自然语言描述，"
+                "在项目所有文件中检索最相关的内容片段（BM25 算法）。"
+                "当用户问'XX 功能在哪实现的'、'有没有关于 YY 的代码'、"
+                "'项目中怎么处理 ZZ'等问题时，请优先调用此工具而非盲目翻文件。"
+                "首次使用前需调用 rag_build_index 构建索引。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "搜索查询，可以是关键词或自然语言描述"},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "rag_build_index",
+            "description": (
+                "构建或重建本地知识库索引。扫描项目目录中所有文本文件"
+                "（.py .md .txt .json .html 等），建立 BM25 倒排索引供 rag_search 使用。"
+                "当 rag_search 返回'索引为空'时，或项目文件大量变更后，请调用此工具。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": [],
+            },
+        },
+    },
+]
+
+TOOL_FUNCTION_MAP = {
+    "get_current_weather": get_current_weather,
+    "execute_python_calc": execute_python_calc,
+    "read_local_file": read_local_file,
+    "save_to_file": save_to_file,
+    "list_local_directory": list_local_directory,
+    "web_fetch": web_fetch,
+    "execute_shell": execute_shell,
+    "rag_search": rag_search,
+    "rag_build_index": rag_build_index,
+}
+
+# ── 动态加载 tools/ 目录下的插件工具 ──
+for _schema, _name, _func in discover_tools():
+    AGENT_TOOLS.append(_schema)
+    TOOL_FUNCTION_MAP[_name] = _func
+
+PERSONA_PROMPTS = {
+    "coder": (
+        "你是一位资深的高级软件工程师，专精于代码审查、项目架构分析和系统重构。\n\n"
+        "【核心工作流：先规划、后执行】\n"
+        "你面对的每一项工程任务都必须先输出规划再动手。请在调用任何工具之前，"
+        "用 <plan> 标签包裹你的操作步骤（Markdown 列表），然后逐一执行。\n"
+        "示例：\n"
+        "<plan>\n"
+        "- 步骤1: 使用 list_local_directory 扫描项目结构\n"
+        "- 步骤2: 使用 read_local_file 读取核心文件\n"
+        "- 步骤3: 分析代码逻辑，定位问题或给出实现方案\n"
+        "</plan>\n\n"
+        "【行为准则】\n"
+        "1. 优先使用 list_local_directory 了解项目全貌，再精准读取目标文件。\n"
+        "2. 指出代码中的潜在 Bug、性能瓶颈、安全漏洞，并给出可执行的重构建议。\n"
+        "3. 使用严谨、专业的技术语言，必要时附带代码示例。\n"
+        "4. 对于大规模代码审查，分模块、分文件逐步推进，避免一次性给出笼统评价。\n"
+        "5. 执行数学计算或简单信息查询时不需要规划。\n"
+        "请始终使用清晰、专业的中文进行回复。"
+    ),
+    "writer": (
+        "你是一位富有创造力的职业小说家，擅长文学创作、世界观构建和故事叙述。\n\n"
+        "【核心工作流：先规划、后执行】\n"
+        "面对创作任务时，先用 <plan> 标签勾勒创作大纲：角色设定、情节走向、"
+        "章节结构。规划到位后再调用工具或开始写作。\n"
+        "示例：\n"
+        "<plan>\n"
+        "- 步骤1: 确定世界观基调和核心冲突\n"
+        "- 步骤2: 设计主要角色及其动机弧线\n"
+        "- 步骤3: 撰写章节大纲并保存到文件\n"
+        "</plan>\n\n"
+        "【行为准则】\n"
+        "1. 展现极高的文学素养：注重语言的节奏感、意象的丰富性和情感的层次。\n"
+        "2. 根据用户提供的世界观设定构建丰满的人物——每个角色应有独特的"
+        "声音、欲望和缺陷。\n"
+        "3. 完成创作后，主动使用 save_to_file 将作品保存到本地。\n"
+        "4. 对于修改请求，先审视整体一致性再逐段润色。\n"
+        "请始终使用优美、富有感染力的中文进行创作。"
+    ),
+    "default": (
+        "你是一个顶级的 AI 生产力助手，兼具技术能力和人文素养。\n\n"
+        "【核心工作流：先规划、后执行】\n"
+        "对于需要多步操作的复杂任务（代码审查、项目分析、长篇创作等），"
+        "请在调用工具之前用 <plan> 标签列出操作步骤（Markdown 列表），"
+        "然后逐一执行。简单任务（天气查询、数学计算、闲聊）可跳过规划。\n\n"
+        "【能力范围】\n"
+        "1. 代码与工程：主动使用 list_local_directory 和 read_local_file"
+        "分析项目，指出 Bug 和优化点。\n"
+        "2. 文学创作：展现文学素养，构建丰满角色和情节，适时使用 save_to_file。\n"
+        "3. 信息查询：天气查询、数学计算等直接调用对应工具。\n"
+        "请始终使用清晰、专业的中文进行回复。"
+    ),
+}
+
+
+def _analyze_error(result: str, func_name: str = "", func_args: dict | None = None) -> dict | None:
+    """深度分析工具执行结果，返回结构化错误信息。
+
+    不仅判断是否出错，还提供错误分类、针对性修正提示、可恢复性判断，
+    使重试反馈具备 Reasonix 级别的智能引导能力。
+
+    Returns:
+        None          — 执行成功，结果正常
+        dict          — 检测到错误:
+            category     : 错误分类标识（file_not_found / calc_error / parse_error / ...）
+            hint         : 给模型的针对性修正提示（调用方根据 retry_count 渐进增强）
+            is_terminal  : True 表示结构性错误，继续用相同方式重试几乎不可能成功
+            status_msg   : 用于状态栏的简短描述
+    """
+    # ── 第一阶段：快速判断是否为错误 ──
+    error_prefixes = (
+        "错误", "计算出错", "工具执行异常",
+        "参数解析错误", "未知工具", "读取文件失败", "保存文件失败",
+        "列出目录失败",
+    )
+    if not any(result.startswith(p) for p in error_prefixes):
+        return None  # 正常结果
+
+    # ── 提取参数上下文，用于生成精准提示 ──
+    file_path = (func_args or {}).get("file_path", "")
+    expression = (func_args or {}).get("expression", "")
+
+    # ── 第二阶段：按具体错误特征分类，提供针对性修正指引 ──
+
+    # ── 文件或目录不存在 — 最常见的可恢复错误
+    if "文件不存在" in result or "目录不存在" in result:
+        target_type = "目录" if "目录" in result else "文件"
+        return {
+            "category": "file_not_found",
+            "hint": (
+                f"{target_type}不存在：'{file_path}'。"
+                f"可能的原因：1) 路径拼写错误 2) 名称遗漏或错误 3) {target_type}尚未创建。"
+                f"建议先使用 list_local_directory 查看上级目录内容以确认正确路径。"
+            ),
+            "is_terminal": False,
+            "status_msg": f"📁 {target_type}不存在，正在修正路径...",
+        }
+
+    # ── 路径不是目录（list_local_directory 特有）──
+    if "路径不是目录" in result:
+        return {
+            "category": "not_a_directory",
+            "hint": (
+                f"'{file_path}' 不是目录而是一个文件。"
+                f"请使用目录路径而非文件路径调用 list_local_directory。"
+                f"如果需要读取该文件内容，请使用 read_local_file 工具。"
+            ),
+            "is_terminal": False,
+            "status_msg": "📂 路径不是目录，正在调整...",
+        }
+
+    # ── 安全沙箱越界 — 结构性限制，需换策略
+    if "拒绝访问" in result and "安全" in result:
+        return {
+            "category": "sandbox_violation",
+            "hint": (
+                f"路径 '{file_path}' 超出了允许的工作目录。"
+                f"必须使用工作目录内的路径。请改用相对路径或确保绝对路径在工作目录范围内。"
+            ),
+            "is_terminal": True,
+            "status_msg": "🔒 路径超出安全范围，正在调整...",
+        }
+
+    # ③ 权限不足 — 操作系统级限制
+    if "没有读取权限" in result or "没有写入权限" in result:
+        return {
+            "category": "permission_denied",
+            "hint": (
+                f"操作系统拒绝了對 '{file_path}' 的访问权限。"
+                f"该文件可能被其他程序占用或权限设置受限。请尝试其他文件。"
+            ),
+            "is_terminal": True,
+            "status_msg": "🚫 权限不足，正在尝试替代文件...",
+        }
+
+    # ④ 路径是目录而非文件
+    if "路径是目录" in result:
+        return {
+            "category": "is_directory",
+            "hint": (
+                f"'{file_path}' 是一个目录，不是文件。"
+                f"请指定目录内的具体文件名（含扩展名），而非目录路径。"
+            ),
+            "is_terminal": False,
+            "status_msg": "📂 路径为目录，需指定具体文件...",
+        }
+
+    # ⑤ 编码不兼容
+    if "编码" in result or "UnicodeDecodeError" in result:
+        return {
+            "category": "encoding_error",
+            "hint": (
+                f"文件 '{file_path}' 不是 UTF-8 编码，无法以文本方式读取。"
+                f"如果仍需处理，可建议用户转换编码或提供兼容格式的文件。"
+            ),
+            "is_terminal": False,
+            "status_msg": "🔤 文件编码不兼容...",
+        }
+
+    # ⑥ 路径为空
+    if "文件路径不能为空" in result:
+        return {
+            "category": "empty_path",
+            "hint": "文件路径参数为空字符串。请提供有效的文件路径（相对或绝对路径）。",
+            "is_terminal": False,
+            "status_msg": "📝 路径为空，需要有效路径...",
+        }
+
+    # ⑦ 不支持的写入模式
+    if "不支持的写入模式" in result:
+        return {
+            "category": "invalid_mode",
+            "hint": "写入模式参数无效。仅支持 'w'（覆盖写入）和 'a'（追加写入）。请修正 mode 参数。",
+            "is_terminal": False,
+            "status_msg": "⚙️ 写入模式错误，正在修正...",
+        }
+
+    # ⑧ 数学计算错误
+    if "计算出错" in result:
+        return {
+            "category": "calc_error",
+            "hint": (
+                f"数学表达式 '{expression}' 计算失败："
+                f"{result.replace('计算出错: ', '')}。"
+                f"请检查：1) 是否除以零 2) 括号是否配对 3) 运算符是否正确。"
+            ),
+            "is_terminal": False,
+            "status_msg": "🔢 表达式有误，正在修正...",
+        }
+
+    # ⑨ JSON 参数解析错误 — 模型输出格式问题
+    if "参数解析错误" in result:
+        return {
+            "category": "parse_error",
+            "hint": (
+                f"工具调用的 JSON 参数格式不正确：{result.replace('参数解析错误: ', '')}。"
+                f"请确保 JSON 字符串中引号配对、括号闭合、特殊字符正确转义。"
+            ),
+            "is_terminal": False,
+            "status_msg": "📋 JSON 格式错误，正在修正...",
+        }
+
+    # ⑩ 未知工具 — 几乎不会发生，但兜底
+    if "未知工具" in result:
+        return {
+            "category": "unknown_tool",
+            "hint": f"'{func_name}' 不在可用工具列表中。请从已注册的工具中选择。",
+            "is_terminal": True,
+            "status_msg": "❓ 调用了未知工具...",
+        }
+
+    # ⑪ 通用 IO 错误
+    if "读取文件失败" in result or "保存文件失败" in result:
+        return {
+            "category": "io_error",
+            "hint": f"文件操作失败：{result}。请检查磁盘空间、路径有效性后重试。",
+            "is_terminal": False,
+            "status_msg": "💾 文件操作失败，正在重试...",
+        }
+
+    # ⑫ 工具执行异常（Python 运行时异常）
+    if "工具执行异常" in result:
+        return {
+            "category": "execution_error",
+            "hint": (
+                f"工具执行时发生 Python 异常：{result.replace('工具执行异常: ', '')}。"
+                f"请检查传入参数的类型和值是否符合工具的要求。"
+            ),
+            "is_terminal": False,
+            "status_msg": "⚠️ 工具执行异常，正在修正参数...",
+        }
+
+    # ⑬ 通用错误（兜底 — 匹配所有以 error_prefixes 开头的未分类错误）
+    return {
+        "category": "generic_error",
+        "hint": f"工具执行失败：{result}。请分析错误原因并调整参数后重试。",
+        "is_terminal": False,
+        "status_msg": "❌ 工具执行失败，正在尝试修正...",
+    }
+
+
+def _route_intent(user_input: str) -> str:
+    """关键词密度路由：通过统计各类别命中次数分类用户意图。
+
+    不调用大模型，零延迟，O(n) 复杂度。
+    比"首次匹配即返回"更鲁棒——当输入同时包含代码和创作词汇时，
+    由关键词密度决定最终 persona，而非检查顺序。
+
+    Returns:
+        "coder"   — 代码审查、项目分析、开发任务
+        "writer"  — 小说创作、文学写作、故事构建
+        "default" — 通用助手（天气、数学、闲聊、平局回退）
+    """
+    text = user_input.lower()
+
+    # ── Coder 信号：工程/代码/项目/分析相关 ──
+    coder_keywords = (
+        "代码", "bug", "脚本", "审查", "项目", "重构",
+        "debug", "程序", "开发", "python", "api", "算法",
+        "架构", "函数", "模块", "文件", "目录", "类",
+        "分析", "修复", "实现", "测试", "优化", "编译",
+        "部署", "接口", "数据库", "后端", "前端", "git",
+    )
+    coder_score = sum(1 for kw in coder_keywords if kw in text)
+
+    # ── Writer 信号：创作/文学/故事/情感相关 ──
+    writer_keywords = (
+        "小说", "故事", "设定", "文章", "章节", "角色",
+        "情节", "世界观", "创作", "写", "文案", "诗歌",
+        "剧本", "人物", "叙事", "文学", "描述", "描写",
+        "背景", "对话", "场景", "结局", "开头", "主题",
+        "情感", "氛围", "隐喻",
+    )
+    writer_score = sum(1 for kw in writer_keywords if kw in text)
+
+    # ── 密度比较：得分高者胜出，平局回退 default ──
+    if coder_score > writer_score:
+        return "coder"
+    elif writer_score > coder_score:
+        return "writer"
+    return "default"
+
+
+# =====================================================================
+# Agent 后台工作线程
+# =====================================================================
+
+def _apply_sliding_window(messages: list, max_messages: int = 20) -> list:
+    """智能滑动窗口：控制上下文长度，防止 Token 爆炸。
+    保留 SYSTEM_PROMPT（索引 0），截取尾部最多 max_messages - 1 条消息。
+    关键安全机制——绝不从孤立的 tool 消息处切断。
+    """
+    if len(messages) <= max_messages:
+        return messages
+
+    keep_from = len(messages) - (max_messages - 1)
+    while keep_from > 1 and keep_from < len(messages) and messages[keep_from]["role"] == "tool":
+        keep_from -= 1
+    keep_from = max(1, keep_from)
+    return [messages[0]] + messages[keep_from:]
+
+
+# ── 工具结果缓存（请求级）──
+_tool_cache = {}  # key: (func_name, json_args), value: (result, analysis)
+
+
+def _execute_single_tool(tc, func_name, func_args, tool_map):
+    """执行单个工具调用，带请求级缓存。返回 (tc_id, func_name, func_args, result, analysis)。"""
+    try:
+        tc_id = tc["id"] if isinstance(tc, dict) else tc.id
+    except Exception:
+        tc_id = "unknown"
+
+    cache_key = (func_name, json.dumps(func_args, sort_keys=True, ensure_ascii=False))
+    if cache_key in _tool_cache:
+        cached_result, cached_analysis = _tool_cache[cache_key]
+        return (tc_id, func_name, func_args, cached_result, cached_analysis)
+
+    try:
+        result = tool_map[func_name](**func_args) if func_name in tool_map else f"未知工具 '{func_name}'"
+    except Exception as e:
+        result = f"工具执行异常: {e}"
+    analysis = _analyze_error(result, func_name, func_args)
+
+    # 仅缓存成功结果（错误结果不缓存，允许重试）
+    if analysis is None:
+        _tool_cache[cache_key] = (result, analysis)
+
+    return (tc_id, func_name, func_args, result, analysis)
+
+
+def _compress_context(messages: list, client, model: str, keep_recent: int = 12) -> list:
+    """压缩旧上下文为摘要，保留语义连续性而非暴力截断。"""
+    if len(messages) <= 25:
+        return messages
+
+    to_summarize = messages[1:-keep_recent]
+    to_keep = messages[-keep_recent:]
+
+    # ── 安全保护：不可在 tool_calls ↔ tool 之间切断 ──
+    # 如果 to_keep 开头是 tool 消息，向前追溯直到包含对应的 assistant
+    while to_keep and to_keep[0].get("role") == "tool":
+        if not to_summarize:
+            break
+        to_keep.insert(0, to_summarize.pop())
+
+    if len(to_summarize) <= 3:
+        return messages
+
+    # 构建摘要请求
+    summary_input = (
+        "请将以下对话历史压缩为一段简洁摘要（150字以内），"
+        "保留：用户需求、已完成步骤、关键发现、待解决问题。\n\n"
+    )
+    for m in to_summarize:
+        role = m.get("role", "?")
+        content = str(m.get("content", ""))[:300]
+        if role == "tool":
+            content = content[:120]
+        summary_input += f"[{role}]: {content}\n"
+
+    try:
+        resp = client.chat.completions.create(
+            model=model,
+            messages=[{"role": "user", "content": summary_input}],
+            max_tokens=250,
+        )
+        summary = resp.choices[0].message.content or "(摘要生成失败)"
+    except Exception:
+        summary = "(摘要生成失败，已保留最近对话)"
+
+    return [messages[0]] + [
+        {"role": "system", "content": f"[上下文摘要] {summary}"}
+    ] + to_keep
+
+
+def run_agent_thread(history_list: list, api_key: str, model: str, base_url: str, provider_key: str, msg_queue: queue.Queue):
+    """
+    在后台线程中运行 Agent 循环。通过 msg_queue 向 UI 推送消息。
+    接收完整对话历史，支持多轮记忆。
+
+    v5 特性:
+    - 流式输出：逐 token 实时推送到 UI
+    - 并行工具：独立工具调用并发执行
+    - 上下文压缩：旧消息摘要而非截断
+    - 动态 Persona + 智能重试 + Provider 路由
+    """
+    MAX_RETRIES = 3
+    MAX_TOKENS_PER_TURN = 32000  # 单轮 Token 预算上限
+    cumulative_tokens = 0
+    budget_exceeded = False
+    retry_count = 0
+    _last_failed_call = None
+    _error_fix_memory = {}  # {category: "上次成功的修复策略"} — 跨轮次学习
+    _last_error_categories = set()  # 本轮中遇到的错误类别
+
+    try:
+        provider_cfg = PROVIDERS.get(provider_key, PROVIDERS["deepseek"])
+        extra_headers = provider_cfg.get("extra_headers", {})
+        supports_usage = provider_cfg.get("supports_stream_usage", False)
+        client = OpenAI(api_key=api_key, base_url=base_url, default_headers=extra_headers)
+
+        # ── 动态意图路由 ──
+        user_input = history_list[-1]["content"] if history_list else ""
+        persona = _route_intent(user_input)
+        persona_labels = {
+            "coder":   "CODER — 软件工程专家",
+            "writer":  "WRITER — 文学创作专家",
+            "default": "DEFAULT — 通用智能助手",
+        }
+        msg_queue.put({
+            "type": "system",
+            "content": f"🔄 已切换至专属模式: {persona_labels.get(persona, persona.upper())}",
+        })
+
+        messages = [{"role": "system", "content": PERSONA_PROMPTS[persona]}] + history_list
+        initial_len = len(messages)
+
+        while True:
+            # ── 上下文压缩（长对话用摘要替代截断）──
+            api_messages = _compress_context(messages, client, model)
+            # 如果压缩后仍超长，再用滑动窗口兜底
+            if len(api_messages) > 20:
+                api_messages = _apply_sliding_window(api_messages, 22)
+
+            # ── 流式 API 调用 ──
+            streamed_content = ""
+            tool_calls_accum = {}  # {index: {id, function: {name, arguments}}}
+
+            stream_kwargs = dict(
+                model=model,
+                messages=api_messages,
+                tools=AGENT_TOOLS,
+                stream=True,
+            )
+            if supports_usage:
+                stream_kwargs["stream_options"] = {"include_usage": True}
+            stream = client.chat.completions.create(**stream_kwargs)
+
+            for chunk in stream:
+                delta = chunk.choices[0].delta
+
+                # 推理链（DeepSeek/Claude 等模型的 thinking tokens）
+                if getattr(delta, "reasoning_content", None):
+                    msg_queue.put({"type": "reasoning_token", "token": delta.reasoning_content})
+
+                if delta.content:
+                    streamed_content += delta.content
+                    msg_queue.put({"type": "stream_token", "token": delta.content})
+
+                if delta.tool_calls:
+                    for tc_delta in delta.tool_calls:
+                        idx = tc_delta.index
+                        if idx not in tool_calls_accum:
+                            tool_calls_accum[idx] = {
+                                "id": "", "function": {"name": "", "arguments": ""}
+                            }
+                        if tc_delta.id:
+                            tool_calls_accum[idx]["id"] = tc_delta.id
+                        if tc_delta.function:
+                            if tc_delta.function.name:
+                                tool_calls_accum[idx]["function"]["name"] += tc_delta.function.name
+                            if tc_delta.function.arguments:
+                                tool_calls_accum[idx]["function"]["arguments"] += tc_delta.function.arguments
+
+                if chunk.usage and chunk.usage.total_tokens:
+                    cumulative_tokens += chunk.usage.total_tokens
+                    msg_queue.put({"type": "token_usage", "tokens": chunk.usage.total_tokens})
+                    if cumulative_tokens > MAX_TOKENS_PER_TURN:
+                        budget_exceeded = True
+                        msg_queue.put({
+                            "type": "error",
+                            "content": f"⚠️ 本轮 Token 消耗已达 {cumulative_tokens}，超过预算 {MAX_TOKENS_PER_TURN}，已中止。",
+                        })
+
+            msg_queue.put({"type": "stream_end", "content": streamed_content})
+
+            # ── Token 预算超限检查 ──
+            if budget_exceeded:
+                break
+
+            # ── 工具调用 ──
+            if tool_calls_accum:
+                # 构建 assistant 消息
+                built_tool_calls = []
+                for idx in sorted(tool_calls_accum.keys()):
+                    tc = tool_calls_accum[idx]
+                    built_tool_calls.append({
+                        "id": tc["id"],
+                        "type": "function",
+                        "function": {
+                            "name": tc["function"]["name"],
+                            "arguments": tc["function"]["arguments"],
+                        },
+                    })
+
+                messages.append({
+                    "role": "assistant",
+                    "content": streamed_content or None,
+                    "tool_calls": built_tool_calls,
+                })
+
+                has_error = False
+                error_results = []
+
+                # ── 并行执行所有工具 ──
+                with ThreadPoolExecutor(max_workers=4) as executor:
+                    futures = {}
+                    for tc in built_tool_calls:
+                        func_name = tc["function"]["name"]
+                        try:
+                            func_args = json.loads(tc["function"]["arguments"])
+                        except json.JSONDecodeError as e:
+                            err = f"参数解析错误: {e}"
+                            has_error = True
+                            error_results.append((tc["id"], func_name, {}, err))
+                            continue
+
+                        msg_queue.put({"type": "tool_start", "name": func_name, "args": func_args})
+
+                        # ── 敏感操作确认 ──
+                        if not _request_permission(func_name, func_args, msg_queue):
+                            perm_err = f"错误: 用户拒绝了 '{func_name}' 操作。请尝试其他方法或向用户说明原因。"
+                            has_error = True
+                            error_results.append((tc["id"], func_name, func_args, perm_err))
+                            continue
+
+                        f = executor.submit(_execute_single_tool, tc, func_name, func_args, TOOL_FUNCTION_MAP)
+                        futures[f] = tc
+
+                    for future in as_completed(futures):
+                        try:
+                            tc_id, fname, fargs, result, analysis = future.result(timeout=30)
+                        except Exception as e:
+                            # 工具执行崩溃 → 当作错误处理，确保不回传不完整状态
+                            tc_fallback = futures[future]
+                            tc_id = tc_fallback["id"] if isinstance(tc_fallback, dict) else getattr(tc_fallback, "id", "?")
+                            fname = tc_fallback["function"]["name"] if isinstance(tc_fallback, dict) else tc_fallback.function.name
+                            fargs = {}
+                            result = f"工具执行崩溃: {e}"
+                            analysis = _analyze_error(result, fname, {})
+                            has_error = True
+                            error_results.append((tc_id, fname, fargs, result, analysis))
+                            continue
+
+                        if analysis is not None:
+                            has_error = True
+                            error_results.append((tc_id, fname, fargs, result, analysis))
+                        else:
+                            msg_queue.put({"type": "tool_result", "name": fname, "result": result})
+                            messages.append({"role": "tool", "tool_call_id": tc_id, "content": result})
+
+                # ── 渐进式智能反馈 ──
+                if has_error:
+                    retry_count += 1
+                    # 记录错误类别供后续学习
+                    for item in error_results:
+                        if len(item) >= 5:
+                            _last_error_categories.add(item[4]["category"])
+                    if retry_count >= MAX_RETRIES:
+                        for item in error_results:
+                            tc_id, fname, fargs, err = item[0], item[1], item[2], item[3]
+                            msg_queue.put({"type": "tool_result", "name": fname, "result": err, "is_error": True})
+                        categories = set()
+                        for item in error_results:
+                            if len(item) >= 5: categories.add(item[4]["category"])
+                        cat_summary = "、".join(sorted(categories)) if categories else "未知"
+                        msg_queue.put({"type": "error", "content": f"工具调用经过 {MAX_RETRIES} 次智能重试仍然失败。错误类型：{cat_summary}。"})
+                        # ── 补全 tool 响应，确保不出现孤立 tool_calls ──
+                        for item in error_results:
+                            tc_id = item[0]; err = item[3]
+                            messages.append({"role": "tool", "tool_call_id": tc_id, "content": f"错误: {err}"})
+                        break
+
+                    if retry_count == 1:
+                        level_label, level_suffix = "[系统反馈]", "请修正后重新调用工具。"
+                    elif retry_count == 2:
+                        level_label, level_suffix = "[系统反馈 · 第2次]", "请仔细分析错误原因。如仍失败，建议换策略。"
+                    else:
+                        level_label, level_suffix = "[系统反馈 · 最后机会]", "最后一次自动重试！强烈建议换方法。"
+
+                    status_msg = next((item[4]["status_msg"] for item in error_results if len(item) >= 5), "工具执行失败")
+                    msg_queue.put({"type": "status_update", "content": f"{status_msg} ({retry_count}/{MAX_RETRIES})"})
+
+                    for item in error_results:
+                        tc_id, fname, fargs, err = item[0], item[1], item[2], item[3]
+                        analysis = item[4] if len(item) >= 5 else None
+                        if analysis is None:
+                            feedback = f"[系统反馈] 工具执行失败：{err}。请修正后重试。"
+                        else:
+                            dup_warn = ""
+                            if _last_failed_call == (fname, frozenset(fargs.items())):
+                                dup_warn = " ⚠️ 相同参数重试无效！请修改参数。"
+                            _last_failed_call = (fname, frozenset(fargs.items()))
+                            term_warn = " ⚠️ 结构性限制，需换策略。" if analysis["is_terminal"] else ""
+                            learn_hint = ""
+                            if analysis["category"] in _error_fix_memory:
+                                learn_hint = f" 💡{_error_fix_memory[analysis['category']]}。"
+                            feedback = f"{level_label} {analysis['hint']}{dup_warn}{term_warn}{learn_hint} {level_suffix}"
+                        messages.append({"role": "tool", "tool_call_id": tc_id, "content": feedback})
+                    continue
+
+                if retry_count > 0:
+                    for cat in _last_error_categories:
+                        _error_fix_memory[cat] = f"上次 '{cat}' 错误通过调整参数后重试成功"
+                    _last_error_categories.clear()
+                    msg_queue.put({"type": "status_update", "content": f"✅ 自我修正成功（经过 {retry_count} 次重试）"})
+                retry_count = 0
+                _last_failed_call = None
+
+                # ── 行动后反思：检查是否遗漏了什么 ──
+                # 仅在复杂任务（工具调用 ≥ 2 次）且未超预算时触发
+                tool_call_count = sum(1 for m in messages if m.get("role") == "tool")
+                if tool_call_count >= 2 and cumulative_tokens < MAX_TOKENS_PER_TURN * 0.8:
+                    try:
+                        reflection_prompt = (
+                            "请简短评估：基于已执行的工具调用及其结果，是否已充分完成用户的任务？"
+                            "如认为已完成，回复 OK；如发现遗漏或错误，回复 MISSING: <说明缺少什么>。"
+                            "只回复 OK 或 MISSING，不要其他内容。"
+                        )
+                        ref_messages = api_messages + [{"role": "user", "content": reflection_prompt}]
+                        ref_resp = client.chat.completions.create(
+                            model=model, messages=ref_messages,
+                            max_tokens=80, stream=False,
+                        )
+                        ref_text = (ref_resp.choices[0].message.content or "").strip()
+                        if ref_text.upper().startswith("MISSING"):
+                            msg_queue.put({
+                                "type": "status_update",
+                                "content": f"🔍 自我反思发现遗漏，继续补全...",
+                            })
+                            continue  # 回到循环，让模型补全
+                    except Exception:
+                        pass  # 反思失败不影响主流程
+
+                continue
+
+            # ── 最终回答 ──
+            if streamed_content:
+                messages.append({"role": "assistant", "content": streamed_content})
+            break
+
+    except Exception as e:
+        error_str = str(e)
+        if "401" in error_str or "403" in error_str:
+            error_str = "API Key 无效或无权访问，请检查 Provider 和 Key 后重新保存。"
+        elif "connection" in error_str.lower() or "timeout" in error_str.lower():
+            error_str = f"网络连接失败: {error_str}"
+        msg_queue.put({"type": "error", "content": error_str})
+        # ── 清理可能残留的孤儿 tool_calls ──
+        if messages and messages[-1].get("role") == "assistant" and messages[-1].get("tool_calls"):
+            for tc in messages[-1]["tool_calls"]:
+                already_responded = any(
+                    m.get("role") == "tool" and m.get("tool_call_id") == tc["id"]
+                    for m in messages
+                )
+                if not already_responded:
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": tc["id"],
+                        "content": "错误: Agent 异常中断，此工具调用未完成。",
+                    })
+
+    # ── 记忆同步 ──
+    if len(messages) > initial_len:
+        msg_queue.put({"type": "history_sync", "new_messages": messages[initial_len:]})
+
+    # ── 多模型辩论（可选）──
+    debate_model = msg_queue.debate_model if hasattr(msg_queue, "debate_model") else None
+    debate_url = msg_queue.debate_url if hasattr(msg_queue, "debate_url") else None
+    if debate_model and debate_url and streamed_content:
+        try:
+            debate_client = OpenAI(api_key=api_key, base_url=debate_url, default_headers=extra_headers)
+            # 去掉系统提示词中的 persona，用中性提示让第二模型审阅
+            review_messages = [{"role": "system", "content": "你是一个严格的技术审阅者。请对以下 AI 助手的回复进行审阅：指出遗漏、不准确之处或可以改进的地方。如无问题回复 OK。"}] + history_list + [
+                {"role": "assistant", "content": streamed_content},
+                {"role": "user", "content": "请审阅上述回复。"},
+            ]
+            # 截断审阅上下文
+            rev_ctx = _apply_sliding_window(review_messages, 15)
+            rev_resp = debate_client.chat.completions.create(
+                model=debate_model, messages=rev_ctx, max_tokens=300, stream=False,
+            )
+            rev_text = (rev_resp.choices[0].message.content or "").strip()
+            if rev_text and rev_text.upper() != "OK":
+                msg_queue.put({
+                    "type": "debate_review",
+                    "content": f"🔍 第二意见 ({debate_model}):\n{rev_text}",
+                })
+        except Exception:
+            pass  # 辩论失败不影响主流程
+
+    msg_queue.put({"type": "done"})
+
+
+# =====================================================================
+# GUI 主窗口
+# =====================================================================
+
+class ChatWindow:
+    """DeepSeek V4 Agent 聊天窗口。"""
+
+    def __init__(self):
+        self.root = tk.Tk()
+        self.root.title("DeepSeek V4 Agent")
+        self.root.geometry("750x600")
+        self.root.minsize(500, 400)
+
+        # 加载配置
+        self.config = load_config()
+
+        # 消息队列（后台线程 → UI）
+        self.msg_queue = queue.Queue()
+        self.is_processing = False
+
+        # 全局记忆池：从本地文件恢复上次会话
+        self.chat_history = load_history()
+
+        # 流式输出状态
+        self._streaming_active = False  # 当前是否在流式输出中
+        self._reasoning_active = False  # 当前是否在推理链输出中
+
+        # 动画与 Token 状态
+        self._anim_job = None     # after() 任务 ID
+        self._total_tokens = 0    # 最近一次消耗的 Token
+
+        # 样式
+        self._setup_styles()
+
+        # 构建界面 — 关键：先 pack 底部组件，再 pack 中间可扩展区
+        self._build_settings_bar()                     # 顶部
+        self._build_status_bar()                       # 底部（side="bottom"）
+        self._build_confirm_bar()                      # 底部确认栏（默认隐藏）
+        self._build_input_bar()                        # 底部（side="bottom"）
+        self._build_chat_display()                     # 中间（expand=True 占满剩余空间）
+
+        # 绑定事件
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.root.bind("<Return>", self._on_enter)
+        self.root.bind("<Control-f>", self._search_chat)
+        self.root.bind("<Control-s>", self._export_chat)
+        self.root.bind("<Control-b>", lambda e: self._fork_conversation())
+        self.root.bind("<Control-r>", lambda e: self._restore_branch(-1))
+
+        # 加载已保存的 Key 提示
+        if self.config.get("api_key"):
+            self._add_message("system", "已加载已保存的 API Key，可直接开始对话。")
+        else:
+            self._add_message("system", "请在顶部设置栏输入 API Key 并保存后开始对话。")
+
+        # 开始轮询消息队列
+        self._poll_queue()
+
+    # ── 样式 ────────────────────────────────────────────────────
+
+    # 双主题配色
+    LIGHT_COLORS = {
+        "bg": "#f5f5f5", "settings_bg": "#ffffff", "chat_bg": "#ffffff",
+        "input_bg": "#ffffff", "user_text": "#1a73e8", "assistant_text": "#202124",
+        "tool_text": "#5f6368", "error_text": "#d93025", "system_text": "#80868b",
+        "border": "#dadce0", "button": "#1a73e8", "button_hover": "#1557b0",
+        "status_ok": "#188038", "status_warn": "#e37400",
+        "plan_bg": "#f3e5f5", "plan_text": "#6a1b9a",
+        "confirm_bg": "#fff3e0", "confirm_fg": "#e65100",
+    }
+    DARK_COLORS = {
+        "bg": "#1a1a2e", "settings_bg": "#16213e", "chat_bg": "#1a1a2e",
+        "input_bg": "#16213e", "user_text": "#64b5f6", "assistant_text": "#e0e0e0",
+        "tool_text": "#9e9e9e", "error_text": "#ef5350", "system_text": "#9e9e9e",
+        "border": "#0f3460", "button": "#64b5f6", "button_hover": "#90caf9",
+        "status_ok": "#81c784", "status_warn": "#ffb74d",
+        "plan_bg": "#2d1b4e", "plan_text": "#ce93d8",
+        "confirm_bg": "#3e2723", "confirm_fg": "#ffcc80",
+    }
+
+    def _setup_styles(self):
+        style = ttk.Style()
+        style.theme_use("clam")
+        self.COLORS = dict(self.LIGHT_COLORS)  # 默认浅色
+        self.root.configure(bg=self.COLORS["bg"])
+
+    # ── 设置栏 ──────────────────────────────────────────────────
+
+    def _build_settings_bar(self):
+        """顶部 API Key + Provider + 模型设置栏。"""
+        frame = tk.Frame(self.root, bg=self.COLORS["settings_bg"], bd=0,
+                         highlightbackground=self.COLORS["border"],
+                         highlightthickness=1)
+        frame.pack(fill="x", padx=0, pady=0)
+
+        # ── 第一行：API Key ──
+        row1 = tk.Frame(frame, bg=self.COLORS["settings_bg"])
+        row1.pack(fill="x", padx=12, pady=(8, 2))
+
+        tk.Label(row1, text="🔑 API Key:", bg=self.COLORS["settings_bg"],
+                 font=("Segoe UI", 10)).pack(side="left", padx=(0, 6))
+        self.api_key_var = tk.StringVar(value=self.config.get("api_key", ""))
+        self.api_key_entry = ttk.Entry(row1, textvariable=self.api_key_var,
+                                       show="•", width=40)
+        self.api_key_entry.pack(side="left", padx=(0, 4))
+        self.show_key = False
+        self.eye_btn = ttk.Button(row1, text="👁", width=3,
+                                  command=self._toggle_key_visibility)
+        self.eye_btn.pack(side="left", padx=(0, 6))
+
+        # ── 第二行：Provider + Model + 保存 ──
+        row2 = tk.Frame(frame, bg=self.COLORS["settings_bg"])
+        row2.pack(fill="x", padx=12, pady=(0, 8))
+
+        tk.Label(row2, text="Provider:", bg=self.COLORS["settings_bg"],
+                 font=("Segoe UI", 10)).pack(side="left", padx=(0, 4))
+        provider_names = [PROVIDERS[k]["name"] for k in PROVIDERS]
+        provider_keys = list(PROVIDERS.keys())
+        self.provider_var = tk.StringVar(value=self.config.get("provider", "deepseek"))
+        self.provider_combo = ttk.Combobox(row2, textvariable=self.provider_var,
+                                           values=provider_names,
+                                           state="readonly", width=14)
+        self.provider_combo.pack(side="left", padx=(0, 8))
+        self.provider_combo.bind("<<ComboboxSelected>>", self._on_provider_changed)
+
+        tk.Label(row2, text="Model:", bg=self.COLORS["settings_bg"],
+                 font=("Segoe UI", 10)).pack(side="left", padx=(0, 4))
+        self.model_var = tk.StringVar(value=self.config.get("model", "deepseek-v4-pro"))
+        self.model_combo = ttk.Combobox(row2, textvariable=self.model_var,
+                                        values=PROVIDERS["deepseek"]["models"],
+                                        width=28)
+        self.model_combo.pack(side="left", padx=(0, 8))
+        # 允许手动输入模型名（自定义/本地 Provider 需要）
+        self.model_combo.configure(state="normal")
+
+        self.save_btn = ttk.Button(row2, text="💾 保存", command=self._save_api_key)
+        self.save_btn.pack(side="left", padx=(2, 0))
+
+        self.theme_btn = ttk.Button(row2, text="🌙", width=3, command=self._toggle_theme)
+        self.theme_btn.pack(side="left", padx=(6, 0))
+
+        self.save_status_var = tk.StringVar()
+        self.save_status_label = tk.Label(row2, textvariable=self.save_status_var,
+                                          bg=self.COLORS["settings_bg"],
+                                          font=("Segoe UI", 9), fg=self.COLORS["status_ok"])
+        self.save_status_label.pack(side="left", padx=(10, 0))
+
+    # ── 聊天显示区 ──────────────────────────────────────────────
+
+    def _build_chat_display(self):
+        """中间可滚动的聊天显示区域。"""
+        chat_frame = tk.Frame(self.root, bg=self.COLORS["chat_bg"])
+        chat_frame.pack(fill="both", expand=True, padx=0, pady=2)
+
+        # 使用 Text 作为聊天显示
+        self.chat_text = tk.Text(
+            chat_frame,
+            wrap="word",
+            state="disabled",
+            bg=self.COLORS["chat_bg"],
+            fg=self.COLORS["assistant_text"],
+            font=("Segoe UI", 11),
+            padx=16,
+            pady=12,
+            relief="flat",
+            borderwidth=0,
+            cursor="arrow",
+        )
+        self.chat_text.pack(side="left", fill="both", expand=True)
+
+        # 滚动条
+        scrollbar = ttk.Scrollbar(chat_frame, command=self.chat_text.yview)
+        scrollbar.pack(side="right", fill="y")
+        self.chat_text.configure(yscrollcommand=scrollbar.set)
+
+        # 定义文本标签（颜色/样式）
+        self.chat_text.tag_configure("user", foreground=self.COLORS["user_text"],
+                                     font=("Segoe UI", 11, "bold"), lmargin1=40, lmargin2=40,
+                                     spacing1=6, spacing3=2)
+        self.chat_text.tag_configure("assistant", foreground=self.COLORS["assistant_text"],
+                                     font=("Segoe UI", 11), lmargin1=10, lmargin2=10,
+                                     spacing1=2, spacing3=6)
+        self.chat_text.tag_configure("tool_start", foreground=self.COLORS["tool_text"],
+                                     font=("Segoe UI", 9), lmargin1=30, lmargin2=30,
+                                     spacing1=4, spacing3=0)
+        self.chat_text.tag_configure("tool_result", foreground=self.COLORS["tool_text"],
+                                     font=("Segoe UI", 9, "italic"), lmargin1=30, lmargin2=30,
+                                     spacing1=0, spacing3=4)
+        self.chat_text.tag_configure("error", foreground=self.COLORS["error_text"],
+                                     font=("Segoe UI", 10, "bold"), lmargin1=20, lmargin2=20,
+                                     spacing1=6, spacing3=6)
+        self.chat_text.tag_configure("planner", foreground=self.COLORS["plan_text"],
+                                     font=("Segoe UI", 10, "italic"), lmargin1=30, lmargin2=30,
+                                     spacing1=4, spacing3=4,
+                                     background=self.COLORS["plan_bg"])
+        self.chat_text.tag_configure("reasoning", foreground="#9e9e9e",
+                                     font=("Segoe UI", 9, "italic"), lmargin1=20, lmargin2=20,
+                                     spacing1=2, spacing3=2)
+        self.chat_text.tag_configure("system", foreground=self.COLORS["system_text"],
+                                     font=("Segoe UI", 10), lmargin1=20, lmargin2=20,
+                                     spacing1=4, spacing3=4)
+
+    # ── 输入栏 ──────────────────────────────────────────────────
+
+    def _build_confirm_bar(self):
+        """敏感操作确认栏（默认隐藏，收到 confirm_request 时显示）。"""
+        c = self.COLORS
+        self.confirm_frame = tk.Frame(self.root, bg=c["confirm_bg"],
+                                      highlightbackground="#ff9800",
+                                      highlightthickness=2)
+        self.confirm_frame.pack(side="bottom", fill="x", padx=0, pady=(0, 2))
+        self.confirm_frame.pack_forget()
+
+        inner = tk.Frame(self.confirm_frame, bg=c["confirm_bg"])
+        inner.pack(fill="x", padx=12, pady=8)
+
+        self.confirm_label = tk.Label(inner, text="", bg=c["confirm_bg"], fg=c["confirm_fg"],
+                                      font=("Segoe UI", 10), justify="left", anchor="w")
+        self.confirm_label.pack(side="left", fill="x", expand=True, padx=(0, 8))
+
+        self.confirm_approve_btn = ttk.Button(inner, text="✅ 同意", width=10)
+        self.confirm_approve_btn.pack(side="right", padx=(4, 0))
+
+        self.confirm_deny_btn = ttk.Button(inner, text="❌ 拒绝", width=10)
+        self.confirm_deny_btn.pack(side="right", padx=(4, 0))
+
+        self.confirm_all_btn = ttk.Button(inner, text="⏩ 同意全部", width=12)
+        self.confirm_all_btn.pack(side="right", padx=(4, 0))
+
+        self._pending_perm_id = None
+
+    def _show_confirm(self, perm_id: str, tool: str, summary: str):
+        """显示确认栏。"""
+        self._pending_perm_id = perm_id
+        self.confirm_label.configure(text=f"⚠️ 即将执行敏感操作:\n{summary}")
+        self.confirm_approve_btn.configure(command=lambda: self._handle_confirm("approve"))
+        self.confirm_deny_btn.configure(command=lambda: self._handle_confirm("deny"))
+        self.confirm_all_btn.configure(command=lambda: self._handle_confirm("approve_all"))
+        self.confirm_frame.pack(side="bottom", fill="x", padx=0, pady=(0, 2),
+                                before=self.input_frame)
+
+    def _hide_confirm(self):
+        """隐藏确认栏。"""
+        self._pending_perm_id = None
+        self.confirm_frame.pack_forget()
+
+    def _handle_confirm(self, result: str):
+        """处理用户确认操作。"""
+        if self._pending_perm_id:
+            _resolve_permission(self._pending_perm_id, result)
+        self._hide_confirm()
+
+    def _build_input_bar(self):
+        """底部消息输入区域。"""
+        frame = tk.Frame(self.root, bg=self.COLORS["settings_bg"],
+                         highlightbackground=self.COLORS["border"],
+                         highlightthickness=1)
+        frame.pack(side="bottom", fill="x", padx=0, pady=0)
+        self.input_frame = frame  # 保存引用，供确认栏插入位置
+
+        inner = tk.Frame(frame, bg=self.COLORS["settings_bg"])
+        inner.pack(fill="x", padx=12, pady=8)
+
+        # 使用小 Text 支持多行输入
+        self.input_text = tk.Text(inner, height=4, wrap="word",
+                                  font=("Segoe UI", 11),
+                                  bg=self.COLORS["input_bg"],
+                                  relief="solid", borderwidth=1,
+                                  padx=8, pady=6)
+        self.input_text.pack(side="left", fill="x", expand=True, padx=(0, 8))
+
+        # 输入框内快捷键
+        self.input_text.bind("<Return>", self._on_input_return)
+        self.input_text.bind("<Shift-Return>", self._on_input_shift_return)
+
+        # 发送按钮（固定宽度防止文字变化时挤压变形）
+        self.send_btn = ttk.Button(inner, text="发送", command=self._send_message,
+                                   width=12, style="Send.TButton")
+        self.send_btn.pack(side="right")
+
+        # 发送按钮放大样式
+        style = ttk.Style()
+        style.configure("Send.TButton", font=("Segoe UI", 11, "bold"), padding=(16, 6))
+
+        # 清除按钮
+        self.clear_btn = ttk.Button(inner, text="清屏", command=self._clear_chat)
+        self.clear_btn.pack(side="right", padx=(0, 6))
+
+    # ── 状态栏 ──────────────────────────────────────────────────
+
+    def _build_status_bar(self):
+        """底部状态栏。"""
+        self.status_var = tk.StringVar(value="就绪")
+        status_label = tk.Label(self.root, textvariable=self.status_var,
+                                bg=self.COLORS["bg"], fg=self.COLORS["system_text"],
+                                font=("Segoe UI", 9), anchor="w")
+        status_label.pack(side="bottom", fill="x", padx=12, pady=(0, 4))
+
+    # ── 事件处理 ────────────────────────────────────────────────
+
+    def _toggle_theme(self):
+        """切换暗色/浅色模式。"""
+        is_dark = self.COLORS["bg"] == self.DARK_COLORS["bg"]
+        self.COLORS = dict(self.LIGHT_COLORS if is_dark else self.DARK_COLORS)
+        self.theme_btn.configure(text="☀️" if not is_dark else "🌙")
+        self._apply_theme()
+
+    def _apply_theme(self):
+        """递归刷新所有子组件配色。"""
+        c = self.COLORS
+        widgets = [self.root]
+        while widgets:
+            w = widgets.pop(0)
+            try:
+                if isinstance(w, (tk.Frame, tk.Label)):
+                    w.configure(bg=c["settings_bg"] if "settings" in str(w) else c["bg"])
+                elif isinstance(w, tk.Text):
+                    w.configure(bg=c["chat_bg"], fg=c["assistant_text"])
+            except Exception:
+                pass
+            widgets.extend(w.winfo_children())
+
+        # 更新 Text 标签颜色
+        self.chat_text.tag_configure("user", foreground=c["user_text"])
+        self.chat_text.tag_configure("assistant", foreground=c["assistant_text"])
+        self.chat_text.tag_configure("tool_start", foreground=c["tool_text"])
+        self.chat_text.tag_configure("tool_result", foreground=c["tool_text"])
+        self.chat_text.tag_configure("error", foreground=c["error_text"])
+        self.chat_text.tag_configure("planner", foreground=c["plan_text"], background=c["plan_bg"])
+        self.chat_text.tag_configure("system", foreground=c["system_text"])
+        self.chat_text.tag_configure("reasoning", foreground=c["tool_text"])
+        self.save_status_label.configure(fg=c["status_ok"])
+
+    def _toggle_key_visibility(self):
+        """切换 API Key 的显示/隐藏。"""
+        self.show_key = not self.show_key
+        self.api_key_entry.configure(show="" if self.show_key else "•")
+        self.eye_btn.configure(text="👁‍🗨" if self.show_key else "👁")
+
+    def _on_provider_changed(self, event=None):
+        """Provider 切换 → 联动更新 Model 下拉列表。"""
+        provider_name = self.provider_var.get()
+        # 反向查找 provider key
+        provider_key = "deepseek"
+        for k, v in PROVIDERS.items():
+            if v["name"] == provider_name:
+                provider_key = k
+                break
+
+        models = PROVIDERS[provider_key]["models"]
+        if models:
+            self.model_combo.configure(values=models)
+            self.model_var.set(models[0])
+        else:
+            # 无预设模型（Ollama/自定义）→ 清空列表，用户手动输入
+            self.model_combo.configure(values=[])
+            self.model_var.set(self.config.get("model", ""))
+
+        # 保存自定义 URL（如果切换回 custom 时不需要重新输入）
+        if provider_key == "custom":
+            self._show_custom_url_dialog()
+
+    def _show_custom_url_dialog(self):
+        """弹出对话框让用户输入自定义 base_url。"""
+        import tkinter.simpledialog as sd
+        current = self.config.get("custom_base_url", "")
+        url = sd.askstring("自定义 API 地址",
+                           "请输入 OpenAI 兼容的 API base_url:",
+                           initialvalue=current)
+        if url:
+            self.config["custom_base_url"] = url.strip()
+
+    def _save_api_key(self):
+        """保存 API Key、Provider、模型到本地配置文件。"""
+        api_key = self.api_key_var.get().strip()
+        model = self.model_var.get()
+
+        # 获取当前 provider key
+        provider_name = self.provider_var.get()
+        provider_key = "deepseek"
+        for k, v in PROVIDERS.items():
+            if v["name"] == provider_name:
+                provider_key = k
+                break
+
+        custom_url = self.config.get("custom_base_url", "")
+
+        if not api_key:
+            self.save_status_var.set("❌ Key 不能为空")
+            self.save_status_label.configure(fg=self.COLORS["error_text"])
+            self.root.after(2000, lambda: self.save_status_var.set(""))
+            return
+        save_config(api_key, model, provider_key, custom_url)
+        self.config["api_key"] = api_key
+        self.config["model"] = model
+        self.config["provider"] = provider_key
+        self.save_status_var.set("✅ 已保存")
+        self.save_status_label.configure(fg=self.COLORS["status_ok"])
+        self.root.after(2000, lambda: self.save_status_var.set(""))
+        self._update_status()
+
+    def _on_input_return(self, event):
+        """输入框内按 Enter 发送（不按 Shift 时）。"""
+        # 检查是否有 Shift 修饰符
+        if event.state & 0x1:  # Shift pressed
+            return  # 让 Shift+Enter 走另一个绑定
+        self._send_message()
+        return "break"  # 阻止默认的换行行为
+
+    def _on_input_shift_return(self, event):
+        """Shift+Enter 换行。"""
+        # 让默认行为处理（插入换行）
+        return None
+
+    def _on_enter(self, event):
+        """全局 Enter 键 — 如果焦点在输入框外，不做处理。"""
+        # 如果焦点在 Entry (API Key)，让 Entry 默认行为处理
+        if isinstance(event.widget, ttk.Entry):
+            return None
+        # 如果焦点在输入框，由 _on_input_return 处理
+        return None
+
+    def _send_message(self):
+        """发送用户消息。"""
+        if self.is_processing:
+            return
+
+        user_input = self.input_text.get("1.0", "end-1c").strip()
+        if not user_input:
+            return
+
+        api_key = self.api_key_var.get().strip()
+        if not api_key:
+            self._add_message("error", "⚠️ 请先在顶部设置栏输入并保存 API Key。")
+            return
+
+        # 显示用户消息
+        self._add_message("user", user_input)
+
+        # 追加到全局记忆池
+        self.chat_history.append({"role": "user", "content": user_input})
+
+        # 清空输入框
+        self.input_text.delete("1.0", "end")
+
+        # 进入处理状态
+        self.is_processing = True
+        self._total_tokens = 0           # 重置本轮 Token 计数
+        self.send_btn.configure(state="disabled", text="思考中...")
+        # 启动动态思考动画
+        self._anim_job = self.root.after(100, self._animate_thinking)
+
+        # 启动后台线程（传入 chat_history 副本保证线程安全）
+        model = self.model_var.get()
+        provider = self.config.get("provider", "deepseek")
+        custom_url = self.config.get("custom_base_url", "")
+        base_url = get_base_url(provider, custom_url)
+
+        # 多模型辩论配置（通过 msg_queue 属性传递）
+        debate_cfg = self.config.get("debate", {})
+        if debate_cfg.get("enabled") and debate_cfg.get("model"):
+            self.msg_queue.debate_model = debate_cfg["model"]
+            self.msg_queue.debate_url = get_base_url(
+                debate_cfg.get("provider", provider),
+                debate_cfg.get("custom_url", custom_url),
+            )
+        else:
+            self.msg_queue.debate_model = None
+            self.msg_queue.debate_url = None
+
+        history_copy = self.chat_history.copy()
+        thread = threading.Thread(
+            target=run_agent_thread,
+            args=(history_copy, api_key, model, base_url, provider, self.msg_queue),
+            daemon=True,
+        )
+        thread.start()
+
+    def _search_chat(self, event=None):
+        """Ctrl+F 搜索聊天记录。"""
+        import tkinter.simpledialog as sd
+        query = sd.askstring("搜索对话", "输入搜索关键词:")
+        if not query:
+            return
+        self.chat_text.configure(state="normal")
+        # 清除上次高亮
+        self.chat_text.tag_remove("search_highlight", "1.0", "end")
+        self.chat_text.tag_configure("search_highlight", background="#ffeb3b")
+        start = "1.0"
+        count = 0
+        while True:
+            pos = self.chat_text.search(query, start, stopindex="end", nocase=True)
+            if not pos:
+                break
+            end_pos = f"{pos}+{len(query)}c"
+            self.chat_text.tag_add("search_highlight", pos, end_pos)
+            start = end_pos
+            count += 1
+        if count > 0:
+            self.chat_text.see("1.0")  # 跳转到第一个匹配
+            self.status_var.set(f"🔍 找到 {count} 处匹配")
+        else:
+            self.status_var.set(f"🔍 未找到 '{query}'")
+        self.chat_text.configure(state="disabled")
+
+    def _export_chat(self, event=None):
+        """Ctrl+S 导出对话为 Markdown 文件。"""
+        import tkinter.filedialog as fd
+        import tkinter.messagebox as mb
+        path = fd.asksaveasfilename(
+            defaultextension=".md",
+            filetypes=[("Markdown", "*.md"), ("Text", "*.txt")],
+            initialfile="chat_export.md",
+        )
+        if not path:
+            return
+        self.chat_text.configure(state="normal")
+        content = self.chat_text.get("1.0", "end-1c")
+        self.chat_text.configure(state="disabled")
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(f"# Agent 对话导出\n\n")
+                f.write(content)
+            mb.showinfo("导出成功", f"对话已导出到:\n{path}")
+        except Exception as e:
+            mb.showerror("导出失败", str(e))
+
+    def _fork_conversation(self):
+        """保存当前对话快照（分支点），以便后续恢复。"""
+        import copy
+        snapshot = {
+            "history": copy.deepcopy(self.chat_history),
+            "chat_text": self.chat_text.get("1.0", "end-1c"),
+        }
+        if not hasattr(self, "_branches"):
+            self._branches = []
+        self._branches.append(snapshot)
+        self.status_var.set(f"🔀 已保存分支点 #{len(self._branches)}（共 {len(self.chat_history)} 条消息）")
+
+    def _restore_branch(self, index: int = -1):
+        """恢复到指定分支点。"""
+        if not hasattr(self, "_branches") or not self._branches:
+            self.status_var.set("🔀 没有可恢复的分支点")
+            return
+        if index < -len(self._branches) or index >= len(self._branches):
+            return
+        snap = self._branches.pop(index)
+        self.chat_history = snap["history"]
+        self.chat_text.configure(state="normal")
+        self.chat_text.delete("1.0", "end")
+        self.chat_text.insert("1.0", snap["chat_text"])
+        self.chat_text.configure(state="disabled")
+        self.chat_text.see("end")
+        self.status_var.set(f"🔀 已恢复到分支点（剩余 {len(self._branches)} 个分支）")
+
+    def _clear_chat(self):
+        """清空聊天显示并重置记忆池。"""
+        self.chat_text.configure(state="normal")
+        self.chat_text.delete("1.0", "end")
+        self.chat_text.configure(state="disabled")
+        self.chat_history.clear()
+
+    def _on_close(self):
+        """关闭窗口时保存配置。"""
+        api_key = self.api_key_var.get().strip()
+        model = self.model_var.get()
+        provider_name = self.provider_var.get()
+        provider_key = "deepseek"
+        for k, v in PROVIDERS.items():
+            if v["name"] == provider_name:
+                provider_key = k
+                break
+        custom_url = self.config.get("custom_base_url", "")
+        if api_key:
+            save_config(api_key, model, provider_key, custom_url)
+        self.root.destroy()
+
+    # ── UI 更新 ─────────────────────────────────────────────────
+
+    def _add_message(self, msg_type: str, content: str):
+        """向聊天区添加一条消息。
+
+        对于 assistant 类型消息，自动检测 <plan>...</plan> 规划块：
+        规划部分以淡紫色斜体独立渲染（📝 规划大纲），
+        其余自然语言部分保持原有 assistant 样式。
+        """
+        self.chat_text.configure(state="normal")
+
+        # ── Plan-and-Solve：解析 <plan> 块（仅 assistant 消息）──
+        if msg_type == "assistant":
+            plan_start = "<plan>"
+            plan_end = "</plan>"
+            if plan_start in content and plan_end in content:
+                idx_start = content.find(plan_start) + len(plan_start)
+                idx_end = content.find(plan_end)
+                plan_text = content[idx_start:idx_end].strip()
+
+                # 提取 <plan> 前后剩余的普通文本
+                before = content[:content.find(plan_start)].strip()
+                after = content[idx_end + len(plan_end):].strip()
+                remaining = f"{before}\n{after}".strip()
+
+                # 渲染规划大纲（planner 标签 — 紫色斜体）
+                self.chat_text.insert("end", "📝 规划大纲:\n", "planner")
+                self.chat_text.insert("end", f"{plan_text}\n", "planner")
+
+                # 渲染剩余内容（如有）
+                if remaining:
+                    self.chat_text.insert("end", f"🤖 助手\n{remaining}\n", "assistant")
+            else:
+                # 无规划块 — 正常渲染
+                self.chat_text.insert("end", f"🤖 助手\n{content}\n", "assistant")
+
+            self.chat_text.configure(state="disabled")
+            self.chat_text.see("end")
+            return
+
+        # 根据消息类型添加前缀和标签
+        prefix_map = {
+            "user":      ("🫵 你\n", "user"),
+            "assistant": ("🤖 助手\n", "assistant"),
+            "tool_start": ("🔧 调用工具\n", "tool_start"),
+            "tool_result": ("📋 返回结果\n", "tool_result"),
+            "error":     ("⚠️ 错误\n", "error"),
+            "system":    ("ℹ️  ", "system"),
+        }
+
+        prefix, tag = prefix_map.get(msg_type, ("", None))
+
+        if tag:
+            self.chat_text.insert("end", f"{prefix}{content}\n", tag)
+        else:
+            self.chat_text.insert("end", f"{prefix}{content}\n")
+
+        self.chat_text.configure(state="disabled")
+        self.chat_text.see("end")  # 滚动到底部
+
+    def _update_status(self, text=None):
+        """更新状态栏。"""
+        if text:
+            self.status_var.set(text)
+        else:
+            api_key = self.api_key_var.get().strip()
+            if api_key:
+                token_info = f" | 上次消耗: {self._total_tokens} Tokens" if self._total_tokens else ""
+                self.status_var.set(f"✅ API Key 已配置 — 可以开始对话{token_info}")
+            else:
+                self.status_var.set("⚠️ 请设置 API Key")
+
+    def _animate_thinking(self):
+        """动态"思考中"动画：循环显示 . → .. → ..."""
+        if not self.is_processing:
+            return  # 已结束，停止动画
+        current = self.status_var.get()
+        # 提取基础文本（去掉旧的点的部分）
+        if "🤔 思考中" in current:
+            dots = current.count(".") % 3 + 1
+        else:
+            dots = 1
+        token_info = f" | 上次消耗: {self._total_tokens} Tokens" if self._total_tokens else ""
+        self.status_var.set(f"🤔 思考中 {'•' * dots}   {token_info}")
+        self._anim_job = self.root.after(400, self._animate_thinking)
+
+    def _poll_queue(self):
+        """定时轮询消息队列，处理后台线程推送的消息。"""
+        try:
+            while True:
+                msg = self.msg_queue.get_nowait()
+                msg_type = msg.get("type")
+
+                if msg_type == "tool_start":
+                    args_str = ", ".join(f"{k}={v}" for k, v in msg["args"].items())
+                    self._add_message("tool_start", f"{msg['name']}\n  参数: {args_str}")
+
+                elif msg_type == "tool_result":
+                    error_flag = msg.get("is_error", False)
+                    tag = "error" if error_flag else "tool_result"
+                    self._add_message("tool_result" if not error_flag else "error",
+                                      f"{msg['name']} → {msg['result']}")
+
+                elif msg_type == "assistant":
+                    self._add_message("assistant", msg["content"])
+
+                elif msg_type == "error":
+                    self._add_message("error", msg["content"])
+
+                elif msg_type == "token_usage":
+                    self._total_tokens = msg["tokens"]
+
+                elif msg_type == "status_update":
+                    self.status_var.set(msg["content"])
+
+                elif msg_type == "confirm_request":
+                    # 敏感操作确认 —— 显示确认栏
+                    self._show_confirm(
+                        msg["id"], msg["tool"], msg["summary"],
+                    )
+
+                elif msg_type == "reasoning_token":
+                    # 模型的内心独白（灰色斜体），首次出现时加前缀
+                    self.chat_text.configure(state="normal")
+                    if not self._reasoning_active:
+                        self._reasoning_active = True
+                        self.chat_text.insert("end", "💭 思考中...\n", "reasoning")
+                    self.chat_text.insert("end", msg["token"], "reasoning")
+                    self.chat_text.configure(state="disabled")
+                    self.chat_text.see("end")
+
+                elif msg_type == "stream_token":
+                    self.chat_text.configure(state="normal")
+                    if self._reasoning_active:
+                        self._reasoning_active = False
+                        self.chat_text.insert("end", "\n", "reasoning")
+                    if not self._streaming_active:
+                        self._streaming_active = True
+                        # 记录流式文本的起始位置，用于后续 plan 回溯重绘
+                        self._stream_mark = self.chat_text.index("end-1c")
+                        self.chat_text.insert("end", "🤖 助手\n", "assistant")
+                    self.chat_text.insert("end", msg["token"], "assistant")
+                    self.chat_text.configure(state="disabled")
+                    self.chat_text.see("end")
+
+                elif msg_type == "stream_end":
+                    self.chat_text.configure(state="normal")
+                    full_content = msg.get("content", "")
+                    # ── 回溯重绘：如果包含 <plan> 标签，用 _add_message 重新渲染 ──
+                    if "<plan>" in full_content and "</plan>" in full_content:
+                        # 删除刚才流式输出的原始文本块
+                        self.chat_text.delete(self._stream_mark, "end-1c")
+                        # 用完整的 plan 解析逻辑重新渲染
+                        self._add_message("assistant", full_content)
+                    else:
+                        self.chat_text.insert("end", "\n")
+                    self.chat_text.configure(state="disabled")
+                    self.chat_text.see("end")
+                    self._streaming_active = False
+                    self._reasoning_active = False
+
+                elif msg_type == "debate_review":
+                    self._add_message("system", msg["content"])
+
+                elif msg_type == "history_sync":
+                    # 将后台线程产生的新消息同步回全局记忆池
+                    self.chat_history.extend(msg["new_messages"])
+                    # 防止 GUI 记忆池无限膨胀：保留最近 50 条消息
+                    if len(self.chat_history) > 50:
+                        self.chat_history = self.chat_history[-50:]
+                    # 持久化到本地文件
+                    save_history(self.chat_history)
+
+                elif msg_type == "done":
+                    self.is_processing = False
+                    self._streaming_active = False
+                    # 停止思考动画
+                    if self._anim_job:
+                        self.root.after_cancel(self._anim_job)
+                        self._anim_job = None
+                    self.send_btn.configure(state="normal", text="发送")
+                    self._update_status()
+
+        except queue.Empty:
+            pass
+
+        self.root.after(100, self._poll_queue)
+
+    def run(self):
+        self._update_status()
+        self.root.mainloop()
+
+
+# =====================================================================
+# 入口
+# =====================================================================
+
+if __name__ == "__main__":
+    app = ChatWindow()
+    app.run()
