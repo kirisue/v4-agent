@@ -580,12 +580,9 @@ def _strip_html_fast(text: str) -> str:
 
 def web_fetch(url: str) -> str:
     """
-    抓取指定 URL 的网页内容并提取纯文本。
-    使用标准库 urllib，零额外依赖。
-    仅允许 http/https 协议，响应大小限制 256KB，超时 10 秒。
-    高性能 HTML 清洗：单次遍历状态机，避免正则回溯卡顿。
-
-    同轮次内：相同 URL 不再重试；累计失败 2 次后建议放弃网络操作。
+    抓取指定 URL 的网页内容并提取纯文本。仅标准库，零额外依赖。
+    限制 256KB / 10s 超时。自动跟随重定向。防验证码/防机器人检测。
+    同轮次：同 URL 不重试，累计 2 次失败自动放弃。
     """
     import urllib.request
     import urllib.error
@@ -597,32 +594,52 @@ def web_fetch(url: str) -> str:
     if not (url.startswith("http://") or url.startswith("https://")):
         return "错误: 仅支持 http:// 和 https:// 协议的 URL。"
 
-    # ── 失败追踪：同一 URL 本轮已失败 → 直接返回缓存错误 ──
+    # ── 失败追踪 ──
     if url in _failed_urls:
-        prev_err = _failed_urls[url]
-        return f"错误: 该 URL 本轮已尝试过且失败（{prev_err}），请勿重试。改用其他方式获取信息。"
-
-    # ── 网络整体不可用 → 直接拒绝 ──
+        return f"错误: 该 URL 本轮已失败（{_failed_urls[url]}），禁止重试。"
     if _web_fail_count >= 2:
-        return (
-            "错误: 本轮已累计 2 次网页抓取失败，网络可能不可用。"
-            "请停止尝试 web_fetch，改用本地文件、已有知识或向用户说明。"
-        )
+        return "错误: 本轮网页抓取已失败 2 次，网络不可用。请停止 web_fetch，用本地知识或告知用户。"
+
+    def _record_fail(reason: str):
+        _failed_urls[url] = reason
+        global _web_fail_count
+        _web_fail_count += 1
 
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; Agent/1.0)"})
+        # 模拟真实浏览器 User-Agent，降低被拦截概率
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/125.0.0.0 Safari/537.36"
+                ),
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+            },
+        )
         with urllib.request.urlopen(req, timeout=10) as resp:
+            # 检查 HTTP 状态码
+            status = resp.getcode()
+            if status != 200:
+                _record_fail(f"HTTP {status}")
+                return f"错误: HTTP {status}，服务器拒绝访问。该 URL 可能需登录或已失效。请勿重试。"
+
             ct = resp.headers.get("Content-Type", "")
             if "text" not in ct and "html" not in ct and "xml" not in ct and "json" not in ct:
-                return f"错误: 不支持的内容类型 '{ct}'，仅处理文本/HTML/JSON。"
+                _record_fail(f"非文本类型: {ct}")
+                return f"错误: 不支持的内容类型 '{ct}'。"
 
             content_length = resp.headers.get("Content-Length")
             if content_length and int(content_length) > 256 * 1024:
-                return f"错误: 响应过大（{int(content_length)//1024}KB），超过 256KB 限制。"
+                _record_fail("响应过大")
+                return f"错误: 响应过大（{int(content_length)//1024}KB），超过限制。"
 
             raw = resp.read(256 * 1024 + 1)
             if len(raw) > 256 * 1024:
-                return "错误: 响应超过 256KB 限制，已截断。"
+                _record_fail("响应超限")
+                return "错误: 响应超过 256KB 限制。"
 
             charset = "utf-8"
             if "charset=" in ct:
@@ -636,20 +653,43 @@ def web_fetch(url: str) -> str:
             except Exception:
                 text = raw.decode("utf-8", errors="replace")
 
-            return _strip_html_fast(text)
+            # 验证码 / 反爬拦截检测
+            if len(text) < 500 and any(kw in text.lower() for kw in (
+                "captcha", "验证码", "访问受限", "blocked", "forbidden",
+                "请点击", "人机验证", "安全检查", "cf-browser-",
+            )):
+                _record_fail("被反爬拦截")
+                return (
+                    "错误: 网站返回了验证码/反爬拦截页面，无法获取真实内容。"
+                    "该网站可能屏蔽了自动化访问，请放弃 web_fetch 尝试其他方式。"
+                )
+
+            result = _strip_html_fast(text)
+
+            # 结果有效性检查
+            if len(result) < 50 or result == "(页面无文本内容)":
+                _record_fail("页面无有效文本")
+                return (
+                    "错误: 页面几乎没有可读文本（可能是纯 JS 渲染页面或空白页）。"
+                    "web_fetch 无法执行 JavaScript，请放弃。"
+                )
+
+            return result
 
     except urllib.error.HTTPError as e:
-        _failed_urls[url] = f"HTTP {e.code}"
-        _web_fail_count += 1
+        _record_fail(f"HTTP {e.code}")
+        if e.code in (403, 429, 503):
+            return f"错误: HTTP {e.code} — 网站拒绝了请求（反爬/限流/维护）。禁止重试。"
         return f"错误: HTTP {e.code} — {e.reason}"
     except urllib.error.URLError as e:
-        err_type = "DNS解析失败" if "getaddrinfo" in str(e.reason).lower() or "nodename" in str(e.reason).lower() else str(e.reason)
-        _failed_urls[url] = err_type
-        _web_fail_count += 1
-        return f"错误: 无法连接到 '{url}' — 网络不可达 ({err_type})。请放弃网络操作，改用本地资源。"
+        reason = str(e.reason).lower()
+        if "getaddrinfo" in reason or "nodename" in reason:
+            _record_fail("DNS解析失败")
+            return "错误: DNS 解析失败，网络不通。请放弃所有 web_fetch 操作。"
+        _record_fail("网络不可达")
+        return f"错误: 无法连接 — 网络不可达。请放弃 web_fetch。"
     except Exception as e:
-        _failed_urls[url] = "未知错误"
-        _web_fail_count += 1
+        _record_fail("异常")
         return f"抓取网页失败: {e}"
 
 
@@ -1446,7 +1486,28 @@ def _analyze_error(result: str, func_name: str = "", func_args: dict | None = No
             "is_terminal": True,
             "status_msg": "🌐 网络不可用，已停止网页抓取...",
         }
-    if "该 URL 本轮已尝试过" in result:
+    if "该 URL 本轮已失败" in result or "该 URL 本轮已尝试过" in result:
+        return {
+            "category": "duplicate_url",
+            "hint": "该 URL 本轮已失败，禁止重试。立刻换其他方式获取信息，或告知用户当前限制。",
+            "is_terminal": True,
+            "status_msg": "🔁 重复 URL 已拦截...",
+        }
+    if "验证码" in result or "反爬拦截" in result or "人机验证" in result or "cf-browser" in result:
+        return {
+            "category": "blocked",
+            "hint": "网站返回了验证码/反爬页面。web_fetch 无法通过验证，请永久放弃此 URL。",
+            "is_terminal": True,
+            "status_msg": "🛡️ 反爬拦截，已放弃...",
+        }
+    if "纯 JS 渲染" in result or "无法执行 JavaScript" in result:
+        return {
+            "category": "js_only",
+            "hint": "页面需要 JS 才能渲染内容。web_fetch 不支持 JS，请放弃此 URL。",
+            "is_terminal": True,
+            "status_msg": "📜 JS 渲染页面，无法抓取...",
+        }
+    if "DNS 解析失败" in result or "网络不通" in result:
         return {
             "category": "duplicate_url",
             "hint": "该 URL 本轮已抓取失败，请勿重试。改用其他方式获取信息。",
@@ -1730,8 +1791,10 @@ def run_agent_thread(history_list: list, api_key: str, model: str, base_url: str
     - 动态 Persona + 智能重试 + Provider 路由
     """
     MAX_RETRIES = 3
+    MAX_TOOL_CALLS = 6       # 每轮最多工具调用次数，防止死循环
     MAX_TOKENS_PER_TURN = max_tokens  # 单轮 Token 预算上限（用户可配置）
     cumulative_tokens = 0
+    total_tool_calls = 0     # 本轮累计工具调用数
 
     # ── 重置失败追踪 ──
     global _failed_urls, _web_fail_count
@@ -1963,9 +2026,21 @@ def run_agent_thread(history_list: list, api_key: str, model: str, base_url: str
                 retry_count = 0
                 _last_failed_call = None
 
+                # ── 工具调用次数上限检查 ──
+                total_tool_calls += len(built_tool_calls)
+                tool_call_count = sum(1 for m in messages if m.get("role") == "tool")
+                if total_tool_calls >= MAX_TOOL_CALLS:
+                    msg_queue.put({
+                        "type": "error",
+                        "content": (
+                            f"⚠️ 本轮已调用 {total_tool_calls} 次工具（上限 {MAX_TOOL_CALLS}），"
+                            "为防止死循环已强制终止。请总结现有结果并回复用户。"
+                        ),
+                    })
+                    break
+
                 # ── 行动后反思：检查是否遗漏了什么 ──
                 # 仅在复杂任务（工具调用 ≥ 2 次）且未超预算时触发
-                tool_call_count = sum(1 for m in messages if m.get("role") == "tool")
                 if tool_call_count >= 2 and cumulative_tokens < MAX_TOKENS_PER_TURN * 0.8:
                     try:
                         reflection_prompt = (
