@@ -1940,10 +1940,10 @@ def _analyze_error(result: str, func_name: str = "", func_args: dict | None = No
         }
     if "DNS 解析失败" in result or "网络不通" in result:
         return {
-            "category": "duplicate_url",
-            "hint": "该 URL 本轮已抓取失败，请勿重试。改用其他方式获取信息。",
+            "category": "dns_failure",
+            "hint": "DNS 解析失败，网络可能完全不通。请放弃所有 web_fetch 操作，用本地资源完成任务。",
             "is_terminal": True,
-            "status_msg": "🔁 重复 URL 已拦截，请换方法...",
+            "status_msg": "🌐 DNS 失败，已放弃网络操作...",
         }
     if "无法连接到" in result and "HTTP" not in result:
         return {
@@ -2430,6 +2430,9 @@ def run_agent_thread(
         max_tokens=max_tokens,
     )
     core.run(history_list)
+
+
+# =====================================================================
 # GUI 主窗口
 # =====================================================================
 
