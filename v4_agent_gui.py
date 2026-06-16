@@ -21,6 +21,8 @@ if getattr(sys, 'frozen', False):
 else:
     _APP_DIR = os.path.dirname(os.path.abspath(__file__))
 ALLOWED_ROOT = _APP_DIR
+MEMORY_DIR = os.path.join(_APP_DIR, "memory")
+os.makedirs(MEMORY_DIR, exist_ok=True)  # 确保记忆目录存在
 
 # ═════════════════════════════════════════════════════════════════════
 # 操作确认系统（双向通信：后台线程 ↔ GUI）
@@ -582,6 +584,8 @@ def web_fetch(url: str) -> str:
     使用标准库 urllib，零额外依赖。
     仅允许 http/https 协议，响应大小限制 256KB，超时 10 秒。
     高性能 HTML 清洗：单次遍历状态机，避免正则回溯卡顿。
+
+    同轮次内：相同 URL 不再重试；累计失败 2 次后建议放弃网络操作。
     """
     import urllib.request
     import urllib.error
@@ -592,6 +596,18 @@ def web_fetch(url: str) -> str:
     url = url.strip()
     if not (url.startswith("http://") or url.startswith("https://")):
         return "错误: 仅支持 http:// 和 https:// 协议的 URL。"
+
+    # ── 失败追踪：同一 URL 本轮已失败 → 直接返回缓存错误 ──
+    if url in _failed_urls:
+        prev_err = _failed_urls[url]
+        return f"错误: 该 URL 本轮已尝试过且失败（{prev_err}），请勿重试。改用其他方式获取信息。"
+
+    # ── 网络整体不可用 → 直接拒绝 ──
+    if _web_fail_count >= 2:
+        return (
+            "错误: 本轮已累计 2 次网页抓取失败，网络可能不可用。"
+            "请停止尝试 web_fetch，改用本地文件、已有知识或向用户说明。"
+        )
 
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; Agent/1.0)"})
@@ -623,10 +639,17 @@ def web_fetch(url: str) -> str:
             return _strip_html_fast(text)
 
     except urllib.error.HTTPError as e:
+        _failed_urls[url] = f"HTTP {e.code}"
+        _web_fail_count += 1
         return f"错误: HTTP {e.code} — {e.reason}"
     except urllib.error.URLError as e:
-        return f"错误: 无法连接到 '{url}' — {e.reason}"
+        err_type = "DNS解析失败" if "getaddrinfo" in str(e.reason).lower() or "nodename" in str(e.reason).lower() else str(e.reason)
+        _failed_urls[url] = err_type
+        _web_fail_count += 1
+        return f"错误: 无法连接到 '{url}' — 网络不可达 ({err_type})。请放弃网络操作，改用本地资源。"
     except Exception as e:
+        _failed_urls[url] = "未知错误"
+        _web_fail_count += 1
         return f"抓取网页失败: {e}"
 
 
@@ -927,6 +950,110 @@ def rag_build_index() -> str:
     return f"✅ {result['message']}：索引了 {result['indexed']} 个新文件块，总计 {result['total_chunks']} 个块。"
 
 
+# ═════════════════════════════════════════════════════════════════════
+# 项目记忆系统 — 持久化知识，跨会话保留
+# ═════════════════════════════════════════════════════════════════════
+
+def _sanitize_memory_name(name: str) -> str:
+    """清洗记忆名：仅保留字母数字和连字符，防路径穿越。"""
+    import re
+    name = name.strip().lower().replace(" ", "-")
+    name = re.sub(r"[^a-z0-9\-_]", "", name)
+    return name[:64] if name else "unnamed"
+
+
+def save_memory(name: str, content: str) -> str:
+    """
+    保存一条项目记忆到 memory/ 目录。跨会话持久化。
+    用于记住：项目结构、用户偏好、失败经验、已完成工作的总结等。
+    """
+    safe = _sanitize_memory_name(name)
+    if not safe or safe == "unnamed":
+        return "错误: 记忆名称不能为空（仅含特殊字符）。"
+    fpath = os.path.join(MEMORY_DIR, f"{safe}.md")
+    try:
+        with open(fpath, "w", encoding="utf-8") as f:
+            f.write(content)
+        return f"✅ 记忆已保存: '{safe}'（{len(content)} 字符）"
+    except Exception as e:
+        return f"保存记忆失败: {e}"
+
+
+def read_memory(name: str) -> str:
+    """
+    读取一条已保存的项目记忆。
+    当需要回顾之前的决策、偏好或项目上下文时使用。
+    """
+    safe = _sanitize_memory_name(name)
+    fpath = os.path.join(MEMORY_DIR, f"{safe}.md")
+    if not os.path.exists(fpath):
+        # 尝试部分匹配
+        candidates = [f for f in os.listdir(MEMORY_DIR) if f.endswith(".md") and safe in f.lower()]
+        if len(candidates) == 1:
+            fpath = os.path.join(MEMORY_DIR, candidates[0])
+        elif len(candidates) > 1:
+            return f"找到多个匹配: {', '.join(c[:-3] for c in candidates[:10])}。请指定更精确的名称。"
+        else:
+            return f"错误: 记忆 '{safe}' 不存在。使用 list_memories 查看所有记忆。"
+    try:
+        with open(fpath, "r", encoding="utf-8") as f:
+            return f.read()
+    except Exception as e:
+        return f"读取记忆失败: {e}"
+
+
+def list_memories() -> str:
+    """
+    列出所有已保存的项目记忆文件。
+    用于了解当前保存了哪些项目知识。
+    """
+    try:
+        files = sorted(
+            [f for f in os.listdir(MEMORY_DIR) if f.endswith(".md")],
+            key=lambda f: os.path.getmtime(os.path.join(MEMORY_DIR, f)),
+            reverse=True,
+        )
+    except Exception as e:
+        return f"列出记忆失败: {e}"
+
+    if not files:
+        return "记忆库为空。使用 save_memory 开始积累项目知识。"
+
+    lines = [f"📚 项目记忆（共 {len(files)} 条，按最近更新排序）：", ""]
+    for fname in files:
+        fpath = os.path.join(MEMORY_DIR, fname)
+        name = fname[:-3]
+        try:
+            with open(fpath, "r", encoding="utf-8") as f:
+                first_line = f.readline().strip()[:80]
+        except Exception:
+            first_line = "(无法读取)"
+        mtime = os.path.getmtime(fpath)
+        import datetime
+        dt = datetime.datetime.fromtimestamp(mtime).strftime("%m-%d %H:%M")
+        lines.append(f"📄 **{name}** ({dt}) — {first_line}")
+    return "\n".join(lines)
+
+
+def _load_memory_catalog() -> str:
+    """扫描 memory/ 目录，生成简洁的记忆摘要注入系统提示词。"""
+    if not os.path.isdir(MEMORY_DIR):
+        return ""
+    files = [f for f in os.listdir(MEMORY_DIR) if f.endswith(".md")]
+    if not files:
+        return ""
+    lines = ["\n[项目记忆] 以下是你之前保存的项目知识，请在对话中主动使用 read_memory 查阅："]
+    for fname in sorted(files):
+        name = fname[:-3]
+        try:
+            with open(os.path.join(MEMORY_DIR, fname), "r", encoding="utf-8") as f:
+                first_line = f.readline().strip()[:100]
+        except Exception:
+            first_line = "(内容不可读)"
+        lines.append(f"  - {name}: {first_line}")
+    return "\n".join(lines)
+
+
 AGENT_TOOLS = [
     {
         "type": "function",
@@ -1112,6 +1239,57 @@ AGENT_TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "save_memory",
+            "description": (
+                "保存一条项目记忆，跨会话持久化。用于记住：项目文件结构、用户偏好、"
+                "已解决的问题、失败经验教训、工作进度总结等。记忆保存在 memory/ 目录下。"
+                "当你学到新东西、完成阶段性工作、或发现需要记住的信息时，主动调用此工具。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "记忆名称（简短英文/拼音标识，如 'project-structure'、'user-prefs'）"},
+                    "content": {"type": "string", "description": "记忆内容（Markdown 格式，包含关键信息和为什么要记住）"},
+                },
+                "required": ["name", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_memory",
+            "description": (
+                "读取一条已保存的项目记忆。当你需要回顾之前的上下文、用户偏好、"
+                "或之前的决策依据时使用。先用 list_memories 查看有哪些记忆。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "要读取的记忆名称（支持部分匹配）"},
+                },
+                "required": ["name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_memories",
+            "description": (
+                "列出所有已保存的项目记忆文件及简要摘要。"
+                "在开始新任务前，先调用此工具了解已有的项目知识。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": [],
+            },
+        },
+    },
 ]
 
 TOOL_FUNCTION_MAP = {
@@ -1124,6 +1302,9 @@ TOOL_FUNCTION_MAP = {
     "execute_shell": execute_shell,
     "rag_search": rag_search,
     "rag_build_index": rag_build_index,
+    "save_memory": save_memory,
+    "read_memory": read_memory,
+    "list_memories": list_memories,
 }
 
 # ── 动态加载 tools/ 目录下的插件工具 ──
@@ -1252,6 +1433,32 @@ def _analyze_error(result: str, func_name: str = "", func_args: dict | None = No
             ),
             "is_terminal": True,
             "status_msg": "🔒 路径超出安全范围，正在调整...",
+        }
+
+    # ── 网络错误 — 不可恢复，立即放弃重试
+    if "网络不可达" in result or "网络可能不可用" in result or "放弃网络操作" in result:
+        return {
+            "category": "network_unavailable",
+            "hint": (
+                "网络连接不可用。请停止调用 web_fetch，改用已有本地知识或向用户坦白限制。"
+                "不要再次尝试抓取任何 URL。"
+            ),
+            "is_terminal": True,
+            "status_msg": "🌐 网络不可用，已停止网页抓取...",
+        }
+    if "该 URL 本轮已尝试过" in result:
+        return {
+            "category": "duplicate_url",
+            "hint": "该 URL 本轮已抓取失败，请勿重试。改用其他方式获取信息。",
+            "is_terminal": True,
+            "status_msg": "🔁 重复 URL 已拦截，请换方法...",
+        }
+    if "无法连接到" in result and "HTTP" not in result:
+        return {
+            "category": "network_unavailable",
+            "hint": "网络无法连接到此 URL。请放弃本次 web_fetch，寻找替代方案。",
+            "is_terminal": True,
+            "status_msg": "🌐 网络连接失败，正在切换策略...",
         }
 
     # ③ 权限不足 — 操作系统级限制
@@ -1436,6 +1643,10 @@ def _apply_sliding_window(messages: list, max_messages: int = 20) -> list:
 # ── 工具结果缓存（请求级）──
 _tool_cache = {}  # key: (func_name, json_args), value: (result, analysis)
 
+# ── 失败追踪（请求级）──
+_failed_urls = {}  # url → error_category; 同轮次内相同 URL 不再重试
+_web_fail_count = 0  # 本轮的 web_fetch 总失败次数
+
 
 def _execute_single_tool(tc, func_name, func_args, tool_map):
     """执行单个工具调用，带请求级缓存。返回 (tc_id, func_name, func_args, result, analysis)。"""
@@ -1521,6 +1732,11 @@ def run_agent_thread(history_list: list, api_key: str, model: str, base_url: str
     MAX_RETRIES = 3
     MAX_TOKENS_PER_TURN = max_tokens  # 单轮 Token 预算上限（用户可配置）
     cumulative_tokens = 0
+
+    # ── 重置失败追踪 ──
+    global _failed_urls, _web_fail_count
+    _failed_urls.clear()
+    _web_fail_count = 0
     budget_exceeded = False
     retry_count = 0
     _last_failed_call = None
@@ -1546,7 +1762,13 @@ def run_agent_thread(history_list: list, api_key: str, model: str, base_url: str
             "content": f"🔄 已切换至专属模式: {persona_labels.get(persona, persona.upper())}",
         })
 
-        messages = [{"role": "system", "content": PERSONA_PROMPTS[persona]}] + history_list
+        # 注入项目记忆摘要
+        base_prompt = PERSONA_PROMPTS[persona]
+        memory_catalog = _load_memory_catalog()
+        if memory_catalog:
+            base_prompt += "\n" + memory_catalog
+
+        messages = [{"role": "system", "content": base_prompt}] + history_list
         initial_len = len(messages)
 
         while True:
