@@ -1477,10 +1477,10 @@ class AgentCore:
                     else:
                         break
 
-                # 渐进式反馈
+                # 渐进式反馈（需传入 messages，确保 tool 响应写入内部历史）
                 _last_failed_call = self._handle_errors(
                     error_results, retry_count, _last_failed_call,
-                    _error_fix_memory, _last_error_categories,
+                    _error_fix_memory, _last_error_categories, messages,
                 )
                 continue
 
@@ -1644,8 +1644,13 @@ class AgentCore:
 
     def _handle_errors(self, error_results: list, retry_count: int,
                        _last_failed_call, _error_fix_memory: dict,
-                       _last_error_categories: set):
-        """渐进式错误反馈（3 级递进）。返回最新的 (fname, frozenset(args)) 用于去重检测。"""
+                       _last_error_categories: set, messages: list | None = None):
+        """渐进式错误反馈（3 级递进）。返回最新的 (fname, frozenset(args)) 用于去重检测。
+
+        关键：error feedback 必须同时写入 GUI observer 和内部 messages 列表。
+        缺少 messages 写入会导致下次 API 调用时出现 "tool_calls must be followed
+        by tool messages" 的 400 错误。
+        """
         if retry_count == 1:
             lvl, suf = "[系统反馈]", "请修正后重新调用工具。"
         elif retry_count == 2:
@@ -1672,7 +1677,10 @@ class AgentCore:
                 if analysis["category"] in _error_fix_memory:
                     learn = f" 💡{_error_fix_memory[analysis['category']]}。"
                 feedback = f"{lvl} {analysis['hint']}{dup}{term}{learn} {suf}"
+            # 同时写入 GUI observer 和内部 messages（API 要求 tool_calls 后必须有 tool 消息）
             self.observer.on_tool_result(fname, feedback, is_error=True)
+            if messages is not None:
+                messages.append({"role": "tool", "tool_call_id": tc_id, "content": feedback})
         return result
 
     # ── 反卡死恢复 ────────────────────────────────────────────────
