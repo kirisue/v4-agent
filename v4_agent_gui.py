@@ -7,9 +7,12 @@ import json
 import os
 import sys
 import ast
+import inspect
 import queue
 import threading
 import tkinter as tk
+from abc import ABC, abstractmethod
+from typing import Callable, get_type_hints
 from tkinter import ttk
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from openai import OpenAI
@@ -25,6 +28,151 @@ MEMORY_DIR = os.path.join(_APP_DIR, "memory")
 os.makedirs(MEMORY_DIR, exist_ok=True)  # 确保记忆目录存在
 
 # ═════════════════════════════════════════════════════════════════════
+# Tool Registry — 装饰器驱动、零样板代码的工具注册系统
+# ═════════════════════════════════════════════════════════════════════
+
+# Python type → JSON Schema type 映射
+_PY_TO_JSON_TYPE = {
+    str: "string", int: "integer", float: "number",
+    bool: "boolean", list: "array", dict: "object",
+}
+
+
+def _infer_schema(func: Callable) -> dict:
+    """从函数的 docstring + type hints 自动推断 OpenAI function schema。
+
+    优先级: 显式 TOOL_SCHEMA 属性 > 自动推断
+    自动推断规则:
+      - docstring 第一行 → description
+      - 参数 type hint → parameters[prop].type
+      - 无默认值的参数 → required
+    """
+    # 显式声明优先
+    if hasattr(func, "TOOL_SCHEMA") and isinstance(func.TOOL_SCHEMA, dict):
+        return dict(func.TOOL_SCHEMA)
+
+    doc = (inspect.getdoc(func) or "").strip()
+    description = doc.split("\n")[0] if doc else func.__name__
+
+    schema: dict = {
+        "type": "object",
+        "properties": {},
+        "required": [],
+    }
+
+    try:
+        hints = get_type_hints(func)
+    except Exception:
+        hints = {}
+
+    sig = inspect.signature(func)
+    for pname, param in sig.parameters.items():
+        if pname in ("self", "cls"):
+            continue
+        py_type = hints.get(pname, str)
+        json_type = _PY_TO_JSON_TYPE.get(py_type, "string")
+        prop: dict = {"type": json_type}
+
+        # 从 docstring 提取参数说明（:param name: description 格式）
+        if doc:
+            import re
+            m = re.search(rf":param\s+{pname}\s*:\s*(.+?)(?:\n|$)", doc)
+            if m:
+                prop["description"] = m.group(1).strip()
+        if not prop.get("description"):
+            prop["description"] = f"{pname} 参数"
+
+        # enum 支持（从 typing.Literal 或显式 TOOL_SCHEMA）
+        schema["properties"][pname] = prop
+
+        if param.default is inspect.Parameter.empty:
+            schema["required"].append(pname)
+
+    if not schema["required"]:
+        del schema["required"]
+
+    return {
+        "name": getattr(func, "TOOL_NAME", func.__name__),
+        "description": description,
+        "parameters": schema,
+    }
+
+
+class ToolRegistry:
+    """工具注册表 — 装饰器驱动的插件系统。
+
+    用法:
+        registry = ToolRegistry()
+
+        @registry.tool()
+        def my_search(query: str) -> str:
+            \"""搜索本地文件。:param query: 搜索关键词\"""
+            return f"结果: {query}"
+
+        # 自动生成 OpenAI function schema，无需手写 dict
+    """
+
+    def __init__(self):
+        self._tools: dict[str, Callable] = {}
+        self._schemas: list[dict] = []
+
+    def tool(self, name: str | None = None):
+        """装饰器：注册一个工具函数。
+
+        Args:
+            name: 工具名（默认用函数名）
+        """
+        def decorator(func: Callable) -> Callable:
+            tool_name = name or getattr(func, "TOOL_NAME", func.__name__)
+            schema = _infer_schema(func)
+            schema["name"] = tool_name
+
+            self._tools[tool_name] = func
+            self._schemas.append({
+                "type": "function",
+                "function": schema,
+            })
+            return func
+        return decorator
+
+    def register(self, func: Callable, name: str | None = None):
+        """编程式注册（等价于 @tool 装饰器）。"""
+        return self.tool(name=name)(func)
+
+    def execute(self, name: str, **kwargs) -> str:
+        """执行指定工具，返回结果字符串。"""
+        func = self._tools.get(name)
+        if func is None:
+            return f"未知工具 '{name}'"
+        try:
+            return func(**kwargs)
+        except Exception as e:
+            return f"工具执行异常: {e}"
+
+    def get_openai_tools(self) -> list[dict]:
+        """返回 OpenAI API 格式的工具列表。"""
+        return list(self._schemas)
+
+    def get_names(self) -> list[str]:
+        return list(self._tools.keys())
+
+    def has(self, name: str) -> bool:
+        return name in self._tools
+
+    def __contains__(self, name: str) -> bool:
+        return name in self._tools
+
+    def __len__(self) -> int:
+        return len(self._tools)
+
+    def __repr__(self) -> str:
+        return f"<ToolRegistry: {', '.join(self.get_names())}>"
+
+
+# ── 全局工具注册表 ──
+_registry = ToolRegistry()
+
+# ═════════════════════════════════════════════════════════════════════
 # 操作确认系统（双向通信：后台线程 ↔ GUI）
 # ═════════════════════════════════════════════════════════════════════
 
@@ -37,7 +185,7 @@ _permission_results = {}   # {perm_id: "approve"|"deny"|"approve_all"}
 _auto_approve = False      # "同意全部" 后自动放行
 
 
-def _request_permission(tool_name: str, tool_args: dict, msg_queue) -> bool:
+def _request_permission(tool_name: str, tool_args: dict, msg_queue=None) -> bool:
     """请求用户确认敏感操作。阻塞后台线程直到 GUI 响应或超时。
 
     Returns:
@@ -56,9 +204,13 @@ def _request_permission(tool_name: str, tool_args: dict, msg_queue) -> bool:
     event = threading.Event()
     _permission_events[perm_id] = event
 
-    # 向 GUI 发送确认请求
+    # 向 GUI 发送确认请求（优先传入队列，回退到全局队列）
+    q = msg_queue or _global_msg_queue
+    if q is None:
+        return False  # 未初始化，安全拒绝
+
     summary = _format_args_summary(tool_name, tool_args)
-    msg_queue.put({
+    q.put({
         "type": "confirm_request",
         "id": perm_id,
         "tool": tool_name,
@@ -246,22 +398,23 @@ def save_config(api_key, model, provider="deepseek", custom_base_url="", max_tok
         }, f, ensure_ascii=False, indent=2)
 
 
-def discover_tools(tools_dir: str = "") -> list:
-    """动态扫描 tools/ 目录，自动注册符合接口的 Python 工具文件。
+def discover_tools(tools_dir: str = "", registry: ToolRegistry | None = None) -> int:
+    """动态扫描 tools/ 目录，自动注册到 ToolRegistry。
 
     每个工具文件需包含:
       - run(**kwargs) -> str  : 工具执行函数
-      - TOOL_SCHEMA: dict    : OpenAI function calling schema
+      - TOOL_SCHEMA: dict    : OpenAI function calling schema（显式声明优先）
       - TOOL_NAME: str       : 工具名称（可选，默认用文件名）
-    返回 (AGENT_TOOLS 条目, TOOL_FUNCTION_MAP 条目) 的列表。
     """
     import importlib.util
+    if registry is None:
+        registry = _registry
     if not tools_dir:
         tools_dir = os.path.join(ALLOWED_ROOT, "tools")
     if not os.path.isdir(tools_dir):
-        return []
+        return 0
 
-    discovered = []
+    count = 0
     for fname in sorted(os.listdir(tools_dir)):
         if not fname.endswith(".py") or fname.startswith("_"):
             continue
@@ -275,18 +428,15 @@ def discover_tools(tools_dir: str = "") -> list:
                 continue
 
             name = getattr(mod, "TOOL_NAME", fname[:-3])
-            schema = {
-                "type": "function",
-                "function": {
-                    "name": name,
-                    **mod.TOOL_SCHEMA,
-                },
-            }
-            discovered.append((schema, name, mod.run))
+            # 将 TOOL_SCHEMA 挂在函数上，让 _infer_schema 优先使用
+            mod.run.TOOL_SCHEMA = mod.TOOL_SCHEMA
+            mod.run.TOOL_NAME = name
+            registry.register(mod.run, name=name)
+            count += 1
         except Exception as e:
             print(f"[工具发现] 跳过 '{fname}': {e}")
 
-    return discovered
+    return count
 
 
 def get_base_url(provider: str, custom_url: str = "") -> str:
@@ -300,6 +450,7 @@ def get_base_url(provider: str, custom_url: str = "") -> str:
 # 工具定义（与 CLI 版保持一致）
 # =====================================================================
 
+@_registry.tool()
 def get_current_weather(city: str) -> str:
     """
     查询城市实时天气（数据来源：wttr.in，免费无需 API Key）。
@@ -327,6 +478,7 @@ def get_current_weather(city: str) -> str:
         return f"查询天气失败: {e}"
 
 
+@_registry.tool()
 def execute_python_calc(expression: str) -> str:
     try:
         tree = ast.parse(expression, mode="eval")
@@ -371,6 +523,7 @@ def _safe_eval(node):
     raise ValueError(f"不支持的表达式类型: {type(node).__name__}")
 
 
+@_registry.tool()
 def read_local_file(file_path: str) -> str:
     """
     读取本地文件内容。
@@ -396,6 +549,7 @@ def read_local_file(file_path: str) -> str:
         return f"读取文件失败: {e}"
 
 
+@_registry.tool()
 def save_to_file(file_path: str, content: str, mode: str = "w") -> str:
     """
     将文本内容保存到本地文件。
@@ -420,6 +574,7 @@ def save_to_file(file_path: str, content: str, mode: str = "w") -> str:
         return f"保存文件失败: {e}"
 
 
+@_registry.tool()
 def list_local_directory(dir_path: str = "") -> str:
     """
     列出本地目录的内容（文件和子目录）。
@@ -578,6 +733,7 @@ def _strip_html_fast(text: str) -> str:
     return out if out else "(页面无文本内容)"
 
 
+@_registry.tool()
 def web_fetch(url: str) -> str:
     """
     抓取指定 URL 的网页内容并提取纯文本。仅标准库，零额外依赖。
@@ -702,6 +858,7 @@ def web_fetch(url: str) -> str:
         return f"抓取网页失败: {e}"
 
 
+@_registry.tool()
 def execute_shell(command: str) -> str:
     """
     在 ALLOWED_ROOT 目录内执行 Shell 命令。
@@ -980,6 +1137,7 @@ class RAGIndex:
             pass
 
 
+@_registry.tool()
 def rag_search(query: str) -> str:
     """
     语义搜索本地知识库。使用 BM25 算法检索与查询最相关的文件片段。
@@ -992,6 +1150,7 @@ def rag_search(query: str) -> str:
     return rag.search(query.strip())
 
 
+@_registry.tool()
 def rag_build_index() -> str:
     """构建/更新本地知识库索引。扫描项目目录中的文本文件并建立 BM25 倒排索引。"""
     rag = RAGIndex()
@@ -1011,6 +1170,7 @@ def _sanitize_memory_name(name: str) -> str:
     return name[:64] if name else "unnamed"
 
 
+@_registry.tool()
 def save_memory(name: str, content: str) -> str:
     """
     保存一条项目记忆到 memory/ 目录。跨会话持久化。
@@ -1028,6 +1188,7 @@ def save_memory(name: str, content: str) -> str:
         return f"保存记忆失败: {e}"
 
 
+@_registry.tool()
 def read_memory(name: str) -> str:
     """
     读取一条已保存的项目记忆。
@@ -1051,6 +1212,7 @@ def read_memory(name: str) -> str:
         return f"读取记忆失败: {e}"
 
 
+@_registry.tool()
 def list_memories() -> str:
     """
     列出所有已保存的项目记忆文件。
@@ -1103,263 +1265,523 @@ def _load_memory_catalog() -> str:
     return "\n".join(lines)
 
 
-AGENT_TOOLS = [
-    {
-        "type": "function",
-        "function": {
-            "name": "get_current_weather",
-            "description": (
-                "查询指定城市的当前天气情况。"
-                "当用户询问某个城市的天气、气温、是否下雨、需要带伞等问题时，请调用此函数获取天气信息。"
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "city": {"type": "string", "description": "要查询天气的城市名称，例如：北京、上海、东京、纽约"}
-                },
-                "required": ["city"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "execute_python_calc",
-            "description": (
-                "安全执行数学表达式计算。"
-                "当用户提出数值计算、四则运算、幂运算、百分比计算等数学需求时，请调用此函数获取计算结果。"
-                "支持的运算包括：加法(+)、减法(-)、乘法(*)、除法(/)、幂运算(**)、整除(//)、取余(%)、及括号嵌套。"
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "expression": {"type": "string", "description": "数学表达式字符串，例如：'3 + 5 * 2'、'(10 - 3) ** 2'"}
-                },
-                "required": ["expression"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "read_local_file",
-            "description": (
-                "读取本地文件内容。"
-                "当用户要求审查代码、检查本地文件、阅读文档、分析项目文件时，"
-                "请调用此函数读取文件。支持任意文本文件（代码、文档、小说等）。"
-                "使用 UTF-8 编码读取。"
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "file_path": {
-                        "type": "string",
-                        "description": "要读取的本地文件完整路径，例如：'C:\\project\\main.py' 或 '/home/user/readme.md'",
-                    }
-                },
-                "required": ["file_path"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "save_to_file",
-            "description": (
-                "将文本内容保存到本地文件。"
-                "当用户要求保存小说章节、代码审查报告、生成的文件、写小说并保存到本地时，"
-                "请调用此函数。默认为覆盖写入（'w'），也可追加（'a'）。"
-                "适用于：创作小说并保存、导出代码审查报告、保存用户指定的任意文本内容。"
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "file_path": {
-                        "type": "string",
-                        "description": "要写入的本地文件完整路径，例如：'C:\\novel\\chapter1.txt'",
-                    },
-                    "content": {
-                        "type": "string",
-                        "description": "要写入的完整文本内容",
-                    },
-                    "mode": {
-                        "type": "string",
-                        "enum": ["w", "a"],
-                        "description": "写入模式：'w' 覆盖写入（默认），'a' 追加到文件末尾",
-                    },
-                },
-                "required": ["file_path", "content"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "list_local_directory",
-            "description": (
-                "列出本地目录的内容（文件和子目录）。"
-                "当不知道具体文件名、需要探索项目结构、查找文件、"
-                "或了解某个目录下有哪些内容时，请优先调用此工具查看目录。"
-                "如果未指定路径参数，默认列出工作根目录。"
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "dir_path": {
-                        "type": "string",
-                        "description": "要列出内容的目录路径。留空则默认使用工作根目录。",
-                    },
-                },
-                "required": [],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "web_fetch",
-            "description": (
-                "抓取指定 URL 的网页内容并提取纯文本。"
-                "当用户要求查询在线文档、阅读网页文章、获取最新信息、"
-                "查阅 API 文档或任何需要访问互联网内容时，请调用此工具。"
-                "仅支持 http/https 协议，自动去除 HTML 标签保留文本。"
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "url": {"type": "string", "description": "要抓取的网页 URL，必须以 http:// 或 https:// 开头"},
-                },
-                "required": ["url"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "execute_shell",
-            "description": (
-                "在工作目录内执行 Shell 命令。"
-                "当用户要求运行脚本、查看 git 状态、安装依赖、执行测试、"
-                "编译代码或任何需要在终端中执行的操作时，请调用此工具。"
-                "命令在工作根目录下执行，超时 30 秒，输出限制 10000 字符。"
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "command": {"type": "string", "description": "要执行的 Shell 命令字符串"},
-                },
-                "required": ["command"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "rag_search",
-            "description": (
-                "语义搜索本地知识库。根据关键词或自然语言描述，"
-                "在项目所有文件中检索最相关的内容片段（BM25 算法）。"
-                "当用户问'XX 功能在哪实现的'、'有没有关于 YY 的代码'、"
-                "'项目中怎么处理 ZZ'等问题时，请优先调用此工具而非盲目翻文件。"
-                "首次使用前需调用 rag_build_index 构建索引。"
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "query": {"type": "string", "description": "搜索查询，可以是关键词或自然语言描述"},
-                },
-                "required": ["query"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "rag_build_index",
-            "description": (
-                "构建或重建本地知识库索引。扫描项目目录中所有文本文件"
-                "（.py .md .txt .json .html 等），建立 BM25 倒排索引供 rag_search 使用。"
-                "当 rag_search 返回'索引为空'时，或项目文件大量变更后，请调用此工具。"
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {},
-                "required": [],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "save_memory",
-            "description": (
-                "保存一条项目记忆，跨会话持久化。用于记住：项目文件结构、用户偏好、"
-                "已解决的问题、失败经验教训、工作进度总结等。记忆保存在 memory/ 目录下。"
-                "当你学到新东西、完成阶段性工作、或发现需要记住的信息时，主动调用此工具。"
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "name": {"type": "string", "description": "记忆名称（简短英文/拼音标识，如 'project-structure'、'user-prefs'）"},
-                    "content": {"type": "string", "description": "记忆内容（Markdown 格式，包含关键信息和为什么要记住）"},
-                },
-                "required": ["name", "content"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "read_memory",
-            "description": (
-                "读取一条已保存的项目记忆。当你需要回顾之前的上下文、用户偏好、"
-                "或之前的决策依据时使用。先用 list_memories 查看有哪些记忆。"
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "name": {"type": "string", "description": "要读取的记忆名称（支持部分匹配）"},
-                },
-                "required": ["name"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "list_memories",
-            "description": (
-                "列出所有已保存的项目记忆文件及简要摘要。"
-                "在开始新任务前，先调用此工具了解已有的项目知识。"
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {},
-                "required": [],
-            },
-        },
-    },
-]
-
-TOOL_FUNCTION_MAP = {
-    "get_current_weather": get_current_weather,
-    "execute_python_calc": execute_python_calc,
-    "read_local_file": read_local_file,
-    "save_to_file": save_to_file,
-    "list_local_directory": list_local_directory,
-    "web_fetch": web_fetch,
-    "execute_shell": execute_shell,
-    "rag_search": rag_search,
-    "rag_build_index": rag_build_index,
-    "save_memory": save_memory,
-    "read_memory": read_memory,
-    "list_memories": list_memories,
-}
-
 # ── 动态加载 tools/ 目录下的插件工具 ──
-for _schema, _name, _func in discover_tools():
-    AGENT_TOOLS.append(_schema)
-    TOOL_FUNCTION_MAP[_name] = _func
+_discovered_count = discover_tools()
+if _discovered_count > 0:
+    import sys as _sys
+    print(f"[工具发现] 从 tools/ 加载了 {_discovered_count} 个插件工具", file=_sys.stderr)
+
+# ═════════════════════════════════════════════════════════════════════
+# AgentObserver — AgentCore → GUI 标准回调接口
+# ═════════════════════════════════════════════════════════════════════
+
+class AgentObserver(ABC):
+    """AgentCore 与 UI 之间的契约接口。
+
+    AgentCore 完全不知道 tkinter / queue 的存在，只通过此接口通知 UI。
+    ChatWindow 实现此接口，把事件渲染为 tkinter 组件。
+    """
+
+    @abstractmethod
+    def on_stream_token(self, token: str): ...
+
+    @abstractmethod
+    def on_reasoning_token(self, token: str): ...
+
+    @abstractmethod
+    def on_stream_end(self, full_content: str): ...
+
+    @abstractmethod
+    def on_tool_start(self, name: str, args: dict): ...
+
+    @abstractmethod
+    def on_tool_result(self, name: str, result: str, is_error: bool = False): ...
+
+    @abstractmethod
+    def on_error(self, content: str): ...
+
+    @abstractmethod
+    def on_system(self, content: str): ...
+
+    @abstractmethod
+    def on_status(self, content: str): ...
+
+    @abstractmethod
+    def on_token_usage(self, tokens: int): ...
+
+    @abstractmethod
+    def on_done(self): ...
+
+    @abstractmethod
+    def on_history_sync(self, new_messages: list): ...
+
+    @abstractmethod
+    def on_confirm_request(self, perm_id: str, tool: str, summary: str) -> None:
+        """显示确认栏（非阻塞）。结果通过 _resolve_permission() 回传。"""
+        ...
+
+    @abstractmethod
+    def on_debate_review(self, content: str): ...
+
+
+# ── 简单观察者（丢弃所有事件，测试用）──
+class NullObserver(AgentObserver):
+    def on_stream_token(self, token: str): pass
+    def on_reasoning_token(self, token: str): pass
+    def on_stream_end(self, full_content: str): pass
+    def on_tool_start(self, name: str, args: dict): pass
+    def on_tool_result(self, name: str, result: str, is_error: bool = False): pass
+    def on_error(self, content: str): pass
+    def on_system(self, content: str): pass
+    def on_status(self, content: str): pass
+    def on_token_usage(self, tokens: int): pass
+    def on_done(self): pass
+    def on_history_sync(self, new_messages: list): pass
+    def on_confirm_request(self, perm_id: str, tool: str, summary: str) -> None: pass
+    def on_debate_review(self, content: str): pass
+
+
+# ═════════════════════════════════════════════════════════════════════
+# AgentCore — 纯逻辑、可测试、零 UI 依赖的 Agent 引擎
+# ═════════════════════════════════════════════════════════════════════
+
+class AgentCore:
+    """AI Agent 核心引擎。完全不依赖 tkinter，通过 AgentObserver 回调通信。
+
+    职责拆分为独立方法:
+      - run()                   主循环入口
+      - _resolve_persona()      意图路由
+      - _stream_response()      流式 LLM 调用
+      - _execute_tools()        并行工具执行
+      - _handle_errors()        渐进式错误反馈
+      - _anti_stuck_recovery()  反卡死恢复协议
+      - _check_limits()         调用次数 / Token 上限检查
+    """
+
+    def __init__(
+        self,
+        api_key: str,
+        model: str,
+        base_url: str,
+        provider_key: str,
+        observer: AgentObserver,
+        registry: ToolRegistry | None = None,
+        max_tokens: int = 32000,
+        max_retries: int = 3,
+        max_tool_calls: int = 6,
+    ):
+        self.api_key = api_key
+        self.model = model
+        self.base_url = base_url
+        self.provider_key = provider_key
+        self.observer = observer
+        self.registry = registry or _registry
+        self.max_tokens = max_tokens
+        self.max_retries = max_retries
+        self.max_tool_calls = max_tool_calls
+
+        # Provider 配置
+        provider_cfg = PROVIDERS.get(provider_key, PROVIDERS["deepseek"])
+        self._extra_headers = provider_cfg.get("extra_headers", {})
+        self._supports_usage = provider_cfg.get("supports_stream_usage", False)
+        self.client = OpenAI(
+            api_key=api_key, base_url=base_url,
+            default_headers=self._extra_headers,
+        )
+
+    # ── 公开接口 ──────────────────────────────────────────────────
+
+    def run(self, history: list) -> list:
+        """主 Agent 循环。返回更新后的消息历史。"""
+        user_input = history[-1]["content"] if history else ""
+
+        # 1. 意图路由
+        persona = self._resolve_persona(user_input)
+        label = {"coder": "CODER", "writer": "WRITER", "default": "DEFAULT"}.get(persona, persona.upper())
+        self.observer.on_system(f"🔄 已切换至专属模式: {label}")
+
+        # 2. 注入系统提示词 + 记忆 + 死信
+        base = PERSONA_PROMPTS[persona]
+        mem = _load_memory_catalog()
+        if mem:
+            base += "\n" + mem
+        dl = _circuit_dead_letter_summary()
+        if dl:
+            base += "\n" + dl
+
+        messages = [{"role": "system", "content": base}] + history
+        initial_len = len(messages)
+
+        # 3. 重置状态
+        global _failed_urls, _web_fail_count
+        _failed_urls.clear()
+        _web_fail_count = 0
+        cumulative_tokens = 0
+        total_tool_calls = 0
+        retry_count = 0
+        recovery_attempts = 0
+        _last_failed_call = None
+        _last_error_categories = set()
+        _error_fix_memory = {}
+
+        # 4. 主循环
+        while True:
+            api_messages = _compress_context(messages, self.client, self.model)
+            if len(api_messages) > 20:
+                api_messages = _apply_sliding_window(api_messages, 22)
+
+            # 流式调用
+            tool_calls_accum, cumulative_tokens, budget_exceeded = self._stream_response(
+                api_messages, cumulative_tokens,
+            )
+            if budget_exceeded:
+                break
+
+            # 无工具调用 → 最终回复
+            if not tool_calls_accum:
+                break
+
+            # 构建 assistant 消息
+            built_tc = self._build_tool_calls(tool_calls_accum)
+            streamed_content = self._last_streamed_content if hasattr(self, '_last_streamed_content') else ""
+            messages.append({
+                "role": "assistant",
+                "content": streamed_content or None,
+                "tool_calls": built_tc,
+            })
+
+            # 执行工具
+            has_error, error_results = self._execute_tools(built_tc, messages)
+
+            # 错误处理
+            if has_error:
+                retry_count += 1
+                for item in error_results:
+                    if len(item) >= 5:
+                        _last_error_categories.add(item[4]["category"])
+
+                if retry_count >= self.max_retries:
+                    # 反卡死恢复
+                    result = self._anti_stuck_recovery(
+                        error_results, recovery_attempts, messages,
+                    )
+                    if result == "retry":
+                        recovery_attempts += 1
+                        retry_count = 0
+                        continue
+                    else:
+                        break
+
+                # 渐进式反馈
+                self._handle_errors(error_results, retry_count, _last_failed_call,
+                                   _error_fix_memory, _last_error_categories)
+                _last_failed_call = self._last_failed_call_cache
+                continue
+
+            # 成功 → 清理错误状态
+            if retry_count > 0:
+                for cat in _last_error_categories:
+                    _error_fix_memory[cat] = f"上次 '{cat}' 错误通过调整参数后重试成功"
+                _last_error_categories.clear()
+                self.observer.on_status(f"✅ 自我修正成功（经过 {retry_count} 次重试）")
+            retry_count = 0
+            _last_failed_call = None
+
+            # 行动后反思
+            total_tool_calls += len(built_tc)
+
+            if self._check_limits(total_tool_calls, cumulative_tokens):
+                break
+
+            tool_call_count = sum(1 for m in messages if m.get("role") == "tool")
+            if tool_call_count >= 2 and cumulative_tokens < self.max_tokens * 0.8:
+                if self._reflect(messages, api_messages):
+                    continue
+
+            continue
+
+        # 同步历史
+        if len(messages) > initial_len:
+            self.observer.on_history_sync(messages[initial_len:])
+
+        # 多模型辩论（可选）
+        self._debate_if_configured(messages, history, streamed_content if hasattr(self, '_last_streamed_content') else "")
+
+        self.observer.on_done()
+        return messages
+
+    # ── 意图路由 ──────────────────────────────────────────────────
+
+    def _resolve_persona(self, user_input: str) -> str:
+        return _route_intent(user_input)
+
+    # ── 流式响应 ──────────────────────────────────────────────────
+
+    def _stream_response(self, api_messages: list, cumulative_tokens: int):
+        """流式调用 LLM。返回 (tool_calls_accum, cumulative_tokens, budget_exceeded)。"""
+        tool_calls_accum = {}
+        streamed_content = ""
+
+        kwargs = dict(
+            model=self.model, messages=api_messages,
+            tools=self.registry.get_openai_tools(), stream=True,
+        )
+        if self._supports_usage:
+            kwargs["stream_options"] = {"include_usage": True}
+
+        stream = self.client.chat.completions.create(**kwargs)
+        for chunk in stream:
+            delta = chunk.choices[0].delta
+            if getattr(delta, "reasoning_content", None):
+                self.observer.on_reasoning_token(delta.reasoning_content)
+            if delta.content:
+                streamed_content += delta.content
+                self.observer.on_stream_token(delta.content)
+            if delta.tool_calls:
+                for tc_delta in delta.tool_calls:
+                    idx = tc_delta.index
+                    if idx not in tool_calls_accum:
+                        tool_calls_accum[idx] = {
+                            "id": "", "function": {"name": "", "arguments": ""},
+                        }
+                    if tc_delta.id:
+                        tool_calls_accum[idx]["id"] = tc_delta.id
+                    if tc_delta.function:
+                        if tc_delta.function.name:
+                            tool_calls_accum[idx]["function"]["name"] += tc_delta.function.name
+                        if tc_delta.function.arguments:
+                            tool_calls_accum[idx]["function"]["arguments"] += tc_delta.function.arguments
+            if chunk.usage and chunk.usage.total_tokens:
+                cumulative_tokens += chunk.usage.total_tokens
+                self.observer.on_token_usage(chunk.usage.total_tokens)
+                if cumulative_tokens > self.max_tokens:
+                    self.observer.on_error(
+                        f"⚠️ 本轮 Token 消耗已达 {cumulative_tokens}，超过预算 {self.max_tokens}，已中止。"
+                    )
+                    self.observer.on_stream_end(streamed_content)
+                    return tool_calls_accum, cumulative_tokens, True
+
+        self.observer.on_stream_end(streamed_content)
+        self._last_streamed_content = streamed_content
+        return tool_calls_accum, cumulative_tokens, False
+
+    # ── 工具执行 ──────────────────────────────────────────────────
+
+    def _build_tool_calls(self, tool_calls_accum: dict) -> list:
+        built = []
+        for idx in sorted(tool_calls_accum.keys()):
+            tc = tool_calls_accum[idx]
+            built.append({
+                "id": tc["id"], "type": "function",
+                "function": {"name": tc["function"]["name"],
+                             "arguments": tc["function"]["arguments"]},
+            })
+        return built
+
+    def _execute_tools(self, built_tc: list, messages: list) -> tuple:
+        """并行执行工具调用。返回 (has_error, error_results)。"""
+        has_error = False
+        error_results = []
+
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            futures = {}
+            for tc in built_tc:
+                func_name = tc["function"]["name"]
+                try:
+                    func_args = json.loads(tc["function"]["arguments"])
+                except json.JSONDecodeError as e:
+                    has_error = True
+                    error_results.append((tc["id"], func_name, {}, f"参数解析错误: {e}"))
+                    continue
+
+                self.observer.on_tool_start(func_name, func_args)
+
+                if not _request_permission(func_name, func_args, self._msg_queue_for_permission()):
+                    has_error = True
+                    error_results.append((
+                        tc["id"], func_name, func_args,
+                        f"错误: 用户拒绝了 '{func_name}' 操作。请尝试其他方法。",
+                    ))
+                    continue
+
+                f = executor.submit(_execute_single_tool, tc, func_name, func_args, self.registry)
+                futures[f] = tc
+
+            for future in as_completed(futures):
+                try:
+                    tc_id, fname, fargs, result, analysis = future.result(timeout=30)
+                except Exception as e:
+                    tc_fb = futures[future]
+                    tc_id = tc_fb["id"] if isinstance(tc_fb, dict) else getattr(tc_fb, "id", "?")
+                    fname = tc_fb["function"]["name"] if isinstance(tc_fb, dict) else tc_fb.function.name
+                    result = f"工具执行崩溃: {e}"
+                    analysis = _analyze_error(result, fname, {})
+                    has_error = True
+                    error_results.append((tc_id, fname, {}, result, analysis))
+                    continue
+
+                if analysis is not None:
+                    has_error = True
+                    error_results.append((tc_id, fname, fargs, result, analysis))
+                else:
+                    self.observer.on_tool_result(fname, result, is_error=False)
+                    messages.append({"role": "tool", "tool_call_id": tc_id, "content": result})
+
+        return has_error, error_results
+
+    def _msg_queue_for_permission(self):
+        """HACK: 确认系统仍通过全局 msg_queue 通信。后续可重构为回调。"""
+        # _request_permission 依赖全局 msg_queue → 临时桥接
+        # AgentCore 不直接持有 msg_queue，通过 observer 间接通信
+        return getattr(self.observer, '_msg_queue', None)
+
+    # ── 错误处理 ──────────────────────────────────────────────────
+
+    def _handle_errors(self, error_results: list, retry_count: int,
+                       _last_failed_call, _error_fix_memory: dict,
+                       _last_error_categories: set):
+        """渐进式错误反馈（3 级递进）。"""
+        if retry_count == 1:
+            lvl, suf = "[系统反馈]", "请修正后重新调用工具。"
+        elif retry_count == 2:
+            lvl, suf = "[系统反馈 · 第2次]", "请仔细分析错误原因。如仍失败，建议换策略。"
+        else:
+            lvl, suf = "[系统反馈 · 最后机会]", "最后一次自动重试！强烈建议换方法。"
+
+        status = next((it[4]["status_msg"] for it in error_results if len(it) >= 5), "工具执行失败")
+        self.observer.on_status(f"{status} ({retry_count}/{self.max_retries})")
+
+        for item in error_results:
+            tc_id, fname, fargs, err = item[0], item[1], item[2], item[3]
+            analysis = item[4] if len(item) >= 5 else None
+            if analysis is None:
+                feedback = f"[系统反馈] 工具执行失败：{err}。请修正后重试。"
+            else:
+                dup = ""
+                if _last_failed_call == (fname, frozenset(fargs.items())):
+                    dup = " ⚠️ 相同参数重试无效！请修改参数。"
+                _last_failed_call_cache = (fname, frozenset(fargs.items()))
+                self._last_failed_call_cache = _last_failed_call_cache
+                term = " ⚠️ 结构性限制，需换策略。" if analysis.get("is_terminal") else ""
+                learn = ""
+                if analysis["category"] in _error_fix_memory:
+                    learn = f" 💡{_error_fix_memory[analysis['category']]}。"
+                feedback = f"{lvl} {analysis['hint']}{dup}{term}{learn} {suf}"
+            self.observer.on_tool_result(fname, feedback, is_error=True)
+
+    # ── 反卡死恢复 ────────────────────────────────────────────────
+
+    def _anti_stuck_recovery(self, error_results: list, recovery_attempts: int,
+                             messages: list) -> str:
+        """借鉴 agent-never-give-up-mcp：结构化恢复协议。返回 'retry' 或 'break'。"""
+        MAX_RECOVERY = 1
+        categories = set()
+        failed_urls_list = []
+
+        for item in error_results:
+            tc_id = item[0]; fname = item[1]; fargs = item[2]; err = item[3]
+            if len(item) >= 5:
+                categories.add(item[4]["category"])
+            if fname == "web_fetch" and "url" in (fargs or {}):
+                failed_urls_list.append(fargs["url"])
+            self.observer.on_tool_result(fname, err, is_error=True)
+            messages.append({"role": "tool", "tool_call_id": tc_id, "content": f"错误: {err}"})
+
+        cat_summary = "、".join(sorted(categories)) if categories else "未知"
+
+        lines = [
+            f"⛔ 你已经尝试了 {self.max_retries} 次工具调用，全部失败。错误类型：{cat_summary}。",
+            "", "【恢复协议】",
+        ]
+        if failed_urls_list:
+            lines.append(
+                f"1. 以下 URL 已确认不可访问，永久放弃：{', '.join(failed_urls_list[:5])}"
+            )
+            lines.append("2. 不要尝试其他 URL，网络/web_fetch 当前不可用")
+        lines.append(f"{len(lines)+1}. 回顾用户原始需求，思考哪些可用已有知识完成")
+        lines.append(f"{len(lines)+1}. 列出 2-3 个不需要 web_fetch 的替代方案，选最优执行")
+        lines.append(f"{len(lines)+1}. 如果确实无法完成，诚实告知用户并说明原因")
+        recovery_prompt = "\n".join(lines)
+
+        self.observer.on_error(recovery_prompt)
+
+        if recovery_attempts < MAX_RECOVERY:
+            self.observer.on_status(f"🔄 反卡死恢复协议 ({recovery_attempts+1}/{MAX_RECOVERY})")
+            messages.append({"role": "user", "content": recovery_prompt})
+            return "retry"
+        else:
+            self.observer.on_error("已触发恢复协议但依然失败，请用已有知识回复用户。")
+            return "break"
+
+    # ── 限制检查 ──────────────────────────────────────────────────
+
+    def _check_limits(self, total_tool_calls: int, cumulative_tokens: int) -> bool:
+        """检查是否超限。返回 True 表示应终止。"""
+        if total_tool_calls >= self.max_tool_calls:
+            self.observer.on_error(
+                f"⚠️ 本轮已调用 {total_tool_calls} 次工具（上限 {self.max_tool_calls}），"
+                "为防止死循环已强制终止。请总结现有结果并回复用户。"
+            )
+            return True
+        if cumulative_tokens > self.max_tokens:
+            return True
+        return False
+
+    # ── 行动后反思 ────────────────────────────────────────────────
+
+    def _reflect(self, messages: list, api_messages: list) -> bool:
+        """行动后反思：检查是否遗漏了什么。返回 True 表示需继续。"""
+        try:
+            prompt = (
+                "请简短评估：基于已执行的工具调用及其结果，是否已充分完成用户的任务？"
+                "如认为已完成，回复 OK；如发现遗漏或错误，回复 MISSING: <说明缺少什么>。"
+                "只回复 OK 或 MISSING，不要其他内容。"
+            )
+            ref = self.client.chat.completions.create(
+                model=self.model,
+                messages=api_messages + [{"role": "user", "content": prompt}],
+                max_tokens=80, stream=False,
+            )
+            if (ref.choices[0].message.content or "").strip().upper().startswith("MISSING"):
+                self.observer.on_status("🔍 自我反思发现遗漏，继续补全...")
+                return True
+        except Exception:
+            pass
+        return False
+
+    # ── 多模型辩论（可选）──────────────────────────────────────────
+
+    def _debate_if_configured(self, messages: list, history: list, streamed_content: str):
+        """如果配置了第二模型，审阅主模型回复。"""
+        # 通过 observer 的附属属性获取配置（临时桥接）
+        debate_model = getattr(self.observer, '_debate_model', None)
+        debate_url = getattr(self.observer, '_debate_url', None)
+        if not debate_model or not debate_url or not streamed_content:
+            return
+        try:
+            dc = OpenAI(api_key=self.api_key, base_url=debate_url,
+                        default_headers=self._extra_headers)
+            review = [{"role": "system", "content": "你是一个严格的技术审阅者。请对以下 AI 助手的回复进行审阅：指出遗漏、不准确之处或可以改进的地方。如无问题回复 OK。"}] + history + [
+                {"role": "assistant", "content": streamed_content},
+                {"role": "user", "content": "请审阅上述回复。"},
+            ]
+            review = _apply_sliding_window(review, 15)
+            resp = dc.chat.completions.create(
+                model=debate_model, messages=review,
+                max_tokens=300, stream=False,
+            )
+            text = (resp.choices[0].message.content or "").strip()
+            if text and text.upper() != "OK":
+                self.observer.on_debate_review(f"🔍 第二意见 ({debate_model}):\n{text}")
+        except Exception:
+            pass
+
+
+# ── 桥接：AgentCore 使用全局 msg_queue 进行权限确认 ──
+# 后续可重构为 observer 回调方式
+
+_global_msg_queue: queue.Queue | None = None  # 由 ChatWindow 在初始化时设置
+
 
 PERSONA_PROMPTS = {
     "coder": (
@@ -1850,7 +2272,7 @@ _failed_urls = {}  # url → error_category; 同轮次内相同 URL 不再重试
 _web_fail_count = 0  # 本轮的 web_fetch 总失败次数
 
 
-def _execute_single_tool(tc, func_name, func_args, tool_map):
+def _execute_single_tool(tc, func_name, func_args, registry: ToolRegistry):
     """执行单个工具调用，带请求级缓存。返回 (tc_id, func_name, func_args, result, analysis)。"""
     try:
         tc_id = tc["id"] if isinstance(tc, dict) else tc.id
@@ -1862,10 +2284,7 @@ def _execute_single_tool(tc, func_name, func_args, tool_map):
         cached_result, cached_analysis = _tool_cache[cache_key]
         return (tc_id, func_name, func_args, cached_result, cached_analysis)
 
-    try:
-        result = tool_map[func_name](**func_args) if func_name in tool_map else f"未知工具 '{func_name}'"
-    except Exception as e:
-        result = f"工具执行异常: {e}"
+    result = registry.execute(func_name, **func_args)
     analysis = _analyze_error(result, func_name, func_args)
 
     # 仅缓存成功结果（错误结果不缓存，允许重试）
@@ -1920,408 +2339,97 @@ def _compress_context(messages: list, client, model: str, keep_recent: int = 12)
     ] + to_keep
 
 
-def run_agent_thread(history_list: list, api_key: str, model: str, base_url: str, provider_key: str, msg_queue: queue.Queue, max_tokens: int = 32000):
+class QueueObserver(AgentObserver):
+    """AgentObserver → msg_queue 桥接。
+
+    把 AgentCore 回调事件转换为 dict 推入 tkinter 兼容的 queue.Queue，
+    让现有 ChatWindow._poll_queue() 无需修改即可消费。
     """
-    在后台线程中运行 Agent 循环。通过 msg_queue 向 UI 推送消息。
-    接收完整对话历史，支持多轮记忆。
 
-    v5 特性:
-    - 流式输出：逐 token 实时推送到 UI
-    - 并行工具：独立工具调用并发执行
-    - 上下文压缩：旧消息摘要而非截断
-    - 动态 Persona + 智能重试 + Provider 路由
-    """
-    MAX_RETRIES = 3
-    MAX_RECOVERY_ATTEMPTS = 1  # 恢复协议最多触发 1 次
-    MAX_TOOL_CALLS = 6       # 每轮最多工具调用次数，防止死循环
-    MAX_TOKENS_PER_TURN = max_tokens  # 单轮 Token 预算上限（用户可配置）
-    cumulative_tokens = 0
-    total_tool_calls = 0     # 本轮累计工具调用数
-    recovery_attempts = 0    # 恢复协议触发次数
+    def __init__(self, msg_queue: queue.Queue, debate_model=None, debate_url=None):
+        self._q = msg_queue
+        self._debate_model = debate_model
+        self._debate_url = debate_url
 
-    # ── 重置失败追踪 ──
-    global _failed_urls, _web_fail_count
-    _failed_urls.clear()
-    _web_fail_count = 0
-    budget_exceeded = False
-    retry_count = 0
-    _last_failed_call = None
-    _error_fix_memory = {}  # {category: "上次成功的修复策略"} — 跨轮次学习
-    _last_error_categories = set()  # 本轮中遇到的错误类别
+    def on_stream_token(self, token: str):
+        self._q.put({"type": "stream_token", "token": token})
 
-    try:
-        provider_cfg = PROVIDERS.get(provider_key, PROVIDERS["deepseek"])
-        extra_headers = provider_cfg.get("extra_headers", {})
-        supports_usage = provider_cfg.get("supports_stream_usage", False)
-        client = OpenAI(api_key=api_key, base_url=base_url, default_headers=extra_headers)
+    def on_reasoning_token(self, token: str):
+        self._q.put({"type": "reasoning_token", "token": token})
 
-        # ── 动态意图路由 ──
-        user_input = history_list[-1]["content"] if history_list else ""
-        persona = _route_intent(user_input)
-        persona_labels = {
-            "coder":   "CODER — 软件工程专家",
-            "writer":  "WRITER — 文学创作专家",
-            "default": "DEFAULT — 通用智能助手",
-        }
-        msg_queue.put({
-            "type": "system",
-            "content": f"🔄 已切换至专属模式: {persona_labels.get(persona, persona.upper())}",
+    def on_stream_end(self, full_content: str):
+        self._q.put({"type": "stream_end", "content": full_content})
+
+    def on_tool_start(self, name: str, args: dict):
+        self._q.put({"type": "tool_start", "name": name, "args": args})
+
+    def on_tool_result(self, name: str, result: str, is_error: bool = False):
+        self._q.put({"type": "tool_result", "name": name, "result": result, "is_error": is_error})
+
+    def on_error(self, content: str):
+        self._q.put({"type": "error", "content": content})
+
+    def on_system(self, content: str):
+        self._q.put({"type": "system", "content": content})
+
+    def on_status(self, content: str):
+        self._q.put({"type": "status_update", "content": content})
+
+    def on_token_usage(self, tokens: int):
+        self._q.put({"type": "token_usage", "tokens": tokens})
+
+    def on_done(self):
+        self._q.put({"type": "done"})
+
+    def on_history_sync(self, new_messages: list):
+        self._q.put({"type": "history_sync", "new_messages": new_messages})
+
+    def on_confirm_request(self, perm_id: str, tool: str, summary: str) -> None:
+        self._q.put({
+            "type": "confirm_request", "id": perm_id,
+            "tool": tool, "summary": summary,
         })
 
-        # 注入项目记忆摘要 + 死信队列（永久失败记录）
-        base_prompt = PERSONA_PROMPTS[persona]
-        memory_catalog = _load_memory_catalog()
-        if memory_catalog:
-            base_prompt += "\n" + memory_catalog
-        dead_letter_hint = _circuit_dead_letter_summary()
-        if dead_letter_hint:
-            base_prompt += "\n" + dead_letter_hint
+    def on_debate_review(self, content: str):
+        self._q.put({"type": "debate_review", "content": content})
 
-        messages = [{"role": "system", "content": base_prompt}] + history_list
-        initial_len = len(messages)
-
-        while True:
-            # ── 上下文压缩（长对话用摘要替代截断）──
-            api_messages = _compress_context(messages, client, model)
-            # 如果压缩后仍超长，再用滑动窗口兜底
-            if len(api_messages) > 20:
-                api_messages = _apply_sliding_window(api_messages, 22)
-
-            # ── 流式 API 调用 ──
-            streamed_content = ""
-            tool_calls_accum = {}  # {index: {id, function: {name, arguments}}}
-
-            stream_kwargs = dict(
-                model=model,
-                messages=api_messages,
-                tools=AGENT_TOOLS,
-                stream=True,
-            )
-            if supports_usage:
-                stream_kwargs["stream_options"] = {"include_usage": True}
-            stream = client.chat.completions.create(**stream_kwargs)
-
-            for chunk in stream:
-                delta = chunk.choices[0].delta
-
-                # 推理链（DeepSeek/Claude 等模型的 thinking tokens）
-                if getattr(delta, "reasoning_content", None):
-                    msg_queue.put({"type": "reasoning_token", "token": delta.reasoning_content})
-
-                if delta.content:
-                    streamed_content += delta.content
-                    msg_queue.put({"type": "stream_token", "token": delta.content})
-
-                if delta.tool_calls:
-                    for tc_delta in delta.tool_calls:
-                        idx = tc_delta.index
-                        if idx not in tool_calls_accum:
-                            tool_calls_accum[idx] = {
-                                "id": "", "function": {"name": "", "arguments": ""}
-                            }
-                        if tc_delta.id:
-                            tool_calls_accum[idx]["id"] = tc_delta.id
-                        if tc_delta.function:
-                            if tc_delta.function.name:
-                                tool_calls_accum[idx]["function"]["name"] += tc_delta.function.name
-                            if tc_delta.function.arguments:
-                                tool_calls_accum[idx]["function"]["arguments"] += tc_delta.function.arguments
-
-                if chunk.usage and chunk.usage.total_tokens:
-                    cumulative_tokens += chunk.usage.total_tokens
-                    msg_queue.put({"type": "token_usage", "tokens": chunk.usage.total_tokens})
-                    if cumulative_tokens > MAX_TOKENS_PER_TURN:
-                        budget_exceeded = True
-                        msg_queue.put({
-                            "type": "error",
-                            "content": f"⚠️ 本轮 Token 消耗已达 {cumulative_tokens}，超过预算 {MAX_TOKENS_PER_TURN}，已中止。",
-                        })
-
-            msg_queue.put({"type": "stream_end", "content": streamed_content})
-
-            # ── Token 预算超限检查 ──
-            if budget_exceeded:
-                break
-
-            # ── 工具调用 ──
-            if tool_calls_accum:
-                # 构建 assistant 消息
-                built_tool_calls = []
-                for idx in sorted(tool_calls_accum.keys()):
-                    tc = tool_calls_accum[idx]
-                    built_tool_calls.append({
-                        "id": tc["id"],
-                        "type": "function",
-                        "function": {
-                            "name": tc["function"]["name"],
-                            "arguments": tc["function"]["arguments"],
-                        },
-                    })
-
-                messages.append({
-                    "role": "assistant",
-                    "content": streamed_content or None,
-                    "tool_calls": built_tool_calls,
-                })
-
-                has_error = False
-                error_results = []
-
-                # ── 并行执行所有工具 ──
-                with ThreadPoolExecutor(max_workers=4) as executor:
-                    futures = {}
-                    for tc in built_tool_calls:
-                        func_name = tc["function"]["name"]
-                        try:
-                            func_args = json.loads(tc["function"]["arguments"])
-                        except json.JSONDecodeError as e:
-                            err = f"参数解析错误: {e}"
-                            has_error = True
-                            error_results.append((tc["id"], func_name, {}, err))
-                            continue
-
-                        msg_queue.put({"type": "tool_start", "name": func_name, "args": func_args})
-
-                        # ── 敏感操作确认 ──
-                        if not _request_permission(func_name, func_args, msg_queue):
-                            perm_err = f"错误: 用户拒绝了 '{func_name}' 操作。请尝试其他方法或向用户说明原因。"
-                            has_error = True
-                            error_results.append((tc["id"], func_name, func_args, perm_err))
-                            continue
-
-                        f = executor.submit(_execute_single_tool, tc, func_name, func_args, TOOL_FUNCTION_MAP)
-                        futures[f] = tc
-
-                    for future in as_completed(futures):
-                        try:
-                            tc_id, fname, fargs, result, analysis = future.result(timeout=30)
-                        except Exception as e:
-                            # 工具执行崩溃 → 当作错误处理，确保不回传不完整状态
-                            tc_fallback = futures[future]
-                            tc_id = tc_fallback["id"] if isinstance(tc_fallback, dict) else getattr(tc_fallback, "id", "?")
-                            fname = tc_fallback["function"]["name"] if isinstance(tc_fallback, dict) else tc_fallback.function.name
-                            fargs = {}
-                            result = f"工具执行崩溃: {e}"
-                            analysis = _analyze_error(result, fname, {})
-                            has_error = True
-                            error_results.append((tc_id, fname, fargs, result, analysis))
-                            continue
-
-                        if analysis is not None:
-                            has_error = True
-                            error_results.append((tc_id, fname, fargs, result, analysis))
-                        else:
-                            msg_queue.put({"type": "tool_result", "name": fname, "result": result})
-                            messages.append({"role": "tool", "tool_call_id": tc_id, "content": result})
-
-                # ── 渐进式智能反馈 ──
-                if has_error:
-                    retry_count += 1
-                    # 记录错误类别供后续学习
-                    for item in error_results:
-                        if len(item) >= 5:
-                            _last_error_categories.add(item[4]["category"])
-                    if retry_count >= MAX_RETRIES:
-                        # ── 反卡死恢复协议（借鉴 agent-never-give-up-mcp）──
-                        # 不是简单放弃，而是引导 agent 反思并换策略
-                        categories = set()
-                        failed_urls_list = []
-                        for item in error_results:
-                            tc_id = item[0]; fname = item[1]; fargs = item[2]; err = item[3]
-                            if len(item) >= 5:
-                                categories.add(item[4]["category"])
-                            if fname == "web_fetch" and "url" in (fargs or {}):
-                                failed_urls_list.append(fargs["url"])
-                            msg_queue.put({"type": "tool_result", "name": fname, "result": err, "is_error": True})
-                            messages.append({"role": "tool", "tool_call_id": tc_id, "content": f"错误: {err}"})
-
-                        cat_summary = "、".join(sorted(categories)) if categories else "未知"
-
-                        # 结构化恢复提示
-                        recovery_lines = [
-                            f"⛔ 你已经尝试了 {MAX_RETRIES} 次工具调用，全部失败。错误类型：{cat_summary}。",
-                            "",
-                            "【恢复协议 — 请严格遵守】",
-                        ]
-                        if failed_urls_list:
-                            recovery_lines.append(
-                                f"1. 以下 URL 已确认不可访问，永久放弃：{', '.join(failed_urls_list[:5])}"
-                            )
-                            recovery_lines.append(
-                                "2. 不要尝试其他 URL 变体或代理，网络/web_fetch 当前不可用"
-                            )
-                        recovery_lines.append(
-                            f"{len(recovery_lines)+1}. 回顾用户的原始需求，思考哪些可以用已有知识和本地工具完成"
-                        )
-                        recovery_lines.append(
-                            f"{len(recovery_lines)+1}. 列出 2-3 个不需要 web_fetch 的替代方案，选最优执行"
-                        )
-                        recovery_lines.append(
-                            f"{len(recovery_lines)+1}. 如果确实无法完成，诚实告知用户并说明原因"
-                        )
-                        recovery_prompt = "\n".join(recovery_lines)
-
-                        msg_queue.put({"type": "error", "content": recovery_prompt})
-
-                        if recovery_attempts < MAX_RECOVERY_ATTEMPTS:
-                            recovery_attempts += 1
-                            msg_queue.put({
-                                "type": "status_update",
-                                "content": f"🔄 反卡死恢复协议已激活 ({recovery_attempts}/{MAX_RECOVERY_ATTEMPTS})",
-                            })
-                            messages.append({
-                                "role": "user",
-                                "content": recovery_prompt,
-                            })
-                            retry_count = 0  # 给一次机会
-                            continue  # 回到工具调用循环
-                        else:
-                            msg_queue.put({
-                                "type": "error",
-                                "content": "已触发恢复协议但依然失败，请用已有知识回复用户。",
-                            })
-                            break
-
-                    if retry_count == 1:
-                        level_label, level_suffix = "[系统反馈]", "请修正后重新调用工具。"
-                    elif retry_count == 2:
-                        level_label, level_suffix = "[系统反馈 · 第2次]", "请仔细分析错误原因。如仍失败，建议换策略。"
-                    else:
-                        level_label, level_suffix = "[系统反馈 · 最后机会]", "最后一次自动重试！强烈建议换方法。"
-
-                    status_msg = next((item[4]["status_msg"] for item in error_results if len(item) >= 5), "工具执行失败")
-                    msg_queue.put({"type": "status_update", "content": f"{status_msg} ({retry_count}/{MAX_RETRIES})"})
-
-                    for item in error_results:
-                        tc_id, fname, fargs, err = item[0], item[1], item[2], item[3]
-                        analysis = item[4] if len(item) >= 5 else None
-                        if analysis is None:
-                            feedback = f"[系统反馈] 工具执行失败：{err}。请修正后重试。"
-                        else:
-                            dup_warn = ""
-                            if _last_failed_call == (fname, frozenset(fargs.items())):
-                                dup_warn = " ⚠️ 相同参数重试无效！请修改参数。"
-                            _last_failed_call = (fname, frozenset(fargs.items()))
-                            term_warn = " ⚠️ 结构性限制，需换策略。" if analysis["is_terminal"] else ""
-                            learn_hint = ""
-                            if analysis["category"] in _error_fix_memory:
-                                learn_hint = f" 💡{_error_fix_memory[analysis['category']]}。"
-                            feedback = f"{level_label} {analysis['hint']}{dup_warn}{term_warn}{learn_hint} {level_suffix}"
-                        messages.append({"role": "tool", "tool_call_id": tc_id, "content": feedback})
-                    continue
-
-                if retry_count > 0:
-                    for cat in _last_error_categories:
-                        _error_fix_memory[cat] = f"上次 '{cat}' 错误通过调整参数后重试成功"
-                    _last_error_categories.clear()
-                    msg_queue.put({"type": "status_update", "content": f"✅ 自我修正成功（经过 {retry_count} 次重试）"})
-                retry_count = 0
-                _last_failed_call = None
-
-                # ── 工具调用次数上限检查 ──
-                total_tool_calls += len(built_tool_calls)
-                tool_call_count = sum(1 for m in messages if m.get("role") == "tool")
-                if total_tool_calls >= MAX_TOOL_CALLS:
-                    msg_queue.put({
-                        "type": "error",
-                        "content": (
-                            f"⚠️ 本轮已调用 {total_tool_calls} 次工具（上限 {MAX_TOOL_CALLS}），"
-                            "为防止死循环已强制终止。请总结现有结果并回复用户。"
-                        ),
-                    })
-                    break
-
-                # ── 行动后反思：检查是否遗漏了什么 ──
-                # 仅在复杂任务（工具调用 ≥ 2 次）且未超预算时触发
-                if tool_call_count >= 2 and cumulative_tokens < MAX_TOKENS_PER_TURN * 0.8:
-                    try:
-                        reflection_prompt = (
-                            "请简短评估：基于已执行的工具调用及其结果，是否已充分完成用户的任务？"
-                            "如认为已完成，回复 OK；如发现遗漏或错误，回复 MISSING: <说明缺少什么>。"
-                            "只回复 OK 或 MISSING，不要其他内容。"
-                        )
-                        ref_messages = api_messages + [{"role": "user", "content": reflection_prompt}]
-                        ref_resp = client.chat.completions.create(
-                            model=model, messages=ref_messages,
-                            max_tokens=80, stream=False,
-                        )
-                        ref_text = (ref_resp.choices[0].message.content or "").strip()
-                        if ref_text.upper().startswith("MISSING"):
-                            msg_queue.put({
-                                "type": "status_update",
-                                "content": f"🔍 自我反思发现遗漏，继续补全...",
-                            })
-                            continue  # 回到循环，让模型补全
-                    except Exception:
-                        pass  # 反思失败不影响主流程
-
-                continue
-
-            # ── 最终回答 ──
-            if streamed_content:
-                messages.append({"role": "assistant", "content": streamed_content})
-            break
-
-    except Exception as e:
-        error_str = str(e)
-        if "401" in error_str or "403" in error_str:
-            error_str = "API Key 无效或无权访问，请检查 Provider 和 Key 后重新保存。"
-        elif "402" in error_str or "insufficient" in error_str.lower() or "quota" in error_str.lower() or "balance" in error_str.lower():
-            error_str = (
-                "💰 账户余额不足或配额已用完，API 拒绝响应。\n\n"
-                "请前往对应平台充值后回复「继续」，或回复「放弃」结束当前任务。\n"
-                f"原始错误: {error_str}"
-            )
-        elif "connection" in error_str.lower() or "timeout" in error_str.lower():
-            error_str = f"网络连接失败: {error_str}"
-        msg_queue.put({"type": "error", "content": error_str})
-        # ── 清理可能残留的孤儿 tool_calls ──
-        if messages and messages[-1].get("role") == "assistant" and messages[-1].get("tool_calls"):
-            for tc in messages[-1]["tool_calls"]:
-                already_responded = any(
-                    m.get("role") == "tool" and m.get("tool_call_id") == tc["id"]
-                    for m in messages
-                )
-                if not already_responded:
-                    messages.append({
-                        "role": "tool",
-                        "tool_call_id": tc["id"],
-                        "content": "错误: Agent 异常中断，此工具调用未完成。",
-                    })
-
-    # ── 记忆同步 ──
-    if len(messages) > initial_len:
-        msg_queue.put({"type": "history_sync", "new_messages": messages[initial_len:]})
-
-    # ── 多模型辩论（可选）──
-    debate_model = msg_queue.debate_model if hasattr(msg_queue, "debate_model") else None
-    debate_url = msg_queue.debate_url if hasattr(msg_queue, "debate_url") else None
-    if debate_model and debate_url and streamed_content:
-        try:
-            debate_client = OpenAI(api_key=api_key, base_url=debate_url, default_headers=extra_headers)
-            # 去掉系统提示词中的 persona，用中性提示让第二模型审阅
-            review_messages = [{"role": "system", "content": "你是一个严格的技术审阅者。请对以下 AI 助手的回复进行审阅：指出遗漏、不准确之处或可以改进的地方。如无问题回复 OK。"}] + history_list + [
-                {"role": "assistant", "content": streamed_content},
-                {"role": "user", "content": "请审阅上述回复。"},
-            ]
-            # 截断审阅上下文
-            rev_ctx = _apply_sliding_window(review_messages, 15)
-            rev_resp = debate_client.chat.completions.create(
-                model=debate_model, messages=rev_ctx, max_tokens=300, stream=False,
-            )
-            rev_text = (rev_resp.choices[0].message.content or "").strip()
-            if rev_text and rev_text.upper() != "OK":
-                msg_queue.put({
-                    "type": "debate_review",
-                    "content": f"🔍 第二意见 ({debate_model}):\n{rev_text}",
-                })
-        except Exception:
-            pass  # 辩论失败不影响主流程
-
-    msg_queue.put({"type": "done"})
+    # Debade 配置透传（AgentCore 通过 getattr 读取）
+    @property
+    def _debate_model(self):
+        return self.__debate_model
+    @_debate_model.setter
+    def _debate_model(self, v):
+        self.__debate_model = v
+    @property
+    def _debate_url(self):
+        return self.__debate_url
+    @_debate_url.setter
+    def _debate_url(self, v):
+        self.__debate_url = v
 
 
-# =====================================================================
+def run_agent_thread(
+    history_list: list, api_key: str, model: str, base_url: str,
+    provider_key: str, msg_queue: queue.Queue, max_tokens: int = 32000,
+):
+    """Agent 后台线程入口（瘦包装，委托给 AgentCore）。
+
+    保持与旧代码的签名兼容，不破坏 ChatWindow 的调用方式。
+    """
+    global _global_msg_queue
+    _global_msg_queue = msg_queue  # 权限确认系统用
+
+    # 辩论配置（通过 observer 属性透传）
+    debate_model = getattr(msg_queue, 'debate_model', None)
+    debate_url = getattr(msg_queue, 'debate_url', None)
+
+    observer = QueueObserver(msg_queue, debate_model=debate_model, debate_url=debate_url)
+    core = AgentCore(
+        api_key=api_key, model=model, base_url=base_url,
+        provider_key=provider_key, observer=observer,
+        max_tokens=max_tokens,
+    )
+    core.run(history_list)
 # GUI 主窗口
 # =====================================================================
 
