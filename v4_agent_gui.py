@@ -600,10 +600,17 @@ def web_fetch(url: str) -> str:
     if _web_fail_count >= 2:
         return "错误: 本轮网页抓取已失败 2 次，网络不可用。请停止 web_fetch，用本地知识或告知用户。"
 
+    # ── 熔断器检查 ──
+    circuit_block = _web_circuit.before_call()
+    if circuit_block:
+        return f"错误: {circuit_block}"
+
     def _record_fail(reason: str):
         _failed_urls[url] = reason
         global _web_fail_count
         _web_fail_count += 1
+        _web_circuit.record_failure(f"{url}: {reason}")
+        _save_circuit_state()  # 持久化死信
 
     try:
         # 模拟真实浏览器 User-Agent，降低被拦截概率
@@ -674,6 +681,8 @@ def web_fetch(url: str) -> str:
                     "web_fetch 无法执行 JavaScript，请放弃。"
                 )
 
+            # 成功 → 熔断器记录成功
+            _web_circuit.record_success()
             return result
 
     except urllib.error.HTTPError as e:
@@ -1704,6 +1713,138 @@ def _apply_sliding_window(messages: list, max_messages: int = 20) -> list:
 # ── 工具结果缓存（请求级）──
 _tool_cache = {}  # key: (func_name, json_args), value: (result, analysis)
 
+# ═════════════════════════════════════════════════════════════════════
+# Circuit Breaker（熔断器）+ 死信队列 — 借鉴 ai-patterns
+# ═════════════════════════════════════════════════════════════════════
+
+import time as _time_module  # 避免与局部变量冲突
+
+class CircuitBreaker:
+    """熔断器：N 次失败后 OPEN，拒绝请求；冷却期后 HALF_OPEN 试探。
+
+    状态机: CLOSED → (failures >= threshold) → OPEN → (cooldown expired) → HALF_OPEN
+            HALF_OPEN + success → CLOSED
+            HALF_OPEN + failure → OPEN (reset cooldown)
+
+    借鉴: ai-patterns (kokouaserge) 的 circuitBreaker 模式
+    """
+    def __init__(self, name: str, failure_threshold: int = 3, cooldown_seconds: float = 300.0):
+        self.name = name
+        self.threshold = failure_threshold
+        self.cooldown = cooldown_seconds
+        self.failures = 0
+        self.last_failure_time = 0.0
+        self.state = "CLOSED"       # CLOSED / OPEN / HALF_OPEN
+        self.total_failures = 0     # 累计（含死信记录）
+        self.dead_letters = []      # [(url, reason, timestamp)]
+
+    def before_call(self) -> str | None:
+        """调用前检查。返回 None=放行, 否则返回拒绝原因字符串。"""
+        if self.state == "CLOSED":
+            return None
+        if self.state == "OPEN":
+            elapsed = _time_module.time() - self.last_failure_time
+            if elapsed >= self.cooldown:
+                self.state = "HALF_OPEN"
+                return None  # 试探放行
+            remaining = int(self.cooldown - elapsed)
+            return (
+                f"⛔ 熔断器已断开（{self.name}）：连续失败 {self.failures} 次，"
+                f"请等待 {remaining}s 后再试。请完全放弃此操作，寻找替代方案。"
+            )
+        # HALF_OPEN: 放行一次试探
+        return None
+
+    def record_success(self):
+        if self.state == "HALF_OPEN":
+            self.state = "CLOSED"
+            self.failures = 0
+
+    def record_failure(self, reason: str = ""):
+        self.failures += 1
+        self.total_failures += 1
+        self.last_failure_time = _time_module.time()
+        if reason:
+            self.dead_letters.append((_time_module.time(), reason))
+        if self.failures >= self.threshold:
+            self.state = "OPEN"
+
+    def dead_letter_summary(self) -> str:
+        """生成死信摘要，注入系统提示词让 agent 永久记住失败。"""
+        if not self.dead_letters:
+            return ""
+        # 只保留最近 20 条
+        recent = self.dead_letters[-20:]
+        lines = [f"⛔ [{self.name}] 以下操作历史上反复失败，请勿重试："]
+        seen = set()
+        for ts, reason in reversed(recent):
+            short = reason[:120]
+            if short not in seen:
+                lines.append(f"  - {short}")
+                seen.add(short)
+        return "\n".join(lines)
+
+    def to_dict(self) -> dict:
+        return {
+            "name": self.name, "state": self.state,
+            "failures": self.failures, "total_failures": self.total_failures,
+            "last_failure_time": self.last_failure_time,
+            "dead_letters": self.dead_letters[-50:],
+        }
+
+    def load_state(self, data: dict):
+        self.state = data.get("state", "CLOSED")
+        self.failures = data.get("failures", 0)
+        self.total_failures = data.get("total_failures", 0)
+        self.last_failure_time = data.get("last_failure_time", 0.0)
+        self.dead_letters = data.get("dead_letters", [])
+        # 冷却过期自动恢复
+        if self.state == "OPEN" and _time_module.time() - self.last_failure_time >= self.cooldown:
+            self.state = "HALF_OPEN"
+
+
+# ── 全局熔断器实例 ──
+_web_circuit = CircuitBreaker("web_fetch", failure_threshold=3, cooldown_seconds=300)
+_shell_circuit = CircuitBreaker("execute_shell", failure_threshold=3, cooldown_seconds=120)
+
+CIRCUIT_STATE_PATH = os.path.join(_APP_DIR, "memory", ".circuit_state.json")
+
+
+def _load_circuit_state():
+    """启动时恢复熔断器状态。"""
+    if os.path.exists(CIRCUIT_STATE_PATH):
+        try:
+            with open(CIRCUIT_STATE_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            _web_circuit.load_state(data.get("web_fetch", {}))
+            _shell_circuit.load_state(data.get("execute_shell", {}))
+        except Exception:
+            pass
+
+
+def _save_circuit_state():
+    """持久化熔断器状态（死信永久保留）。"""
+    try:
+        os.makedirs(os.path.dirname(CIRCUIT_STATE_PATH), exist_ok=True)
+        with open(CIRCUIT_STATE_PATH, "w", encoding="utf-8") as f:
+            json.dump({
+                "web_fetch": _web_circuit.to_dict(),
+                "execute_shell": _shell_circuit.to_dict(),
+            }, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+def _circuit_dead_letter_summary() -> str:
+    """汇总所有熔断器的死信，注入系统提示词。"""
+    parts = []
+    for cb in [_web_circuit, _shell_circuit]:
+        s = cb.dead_letter_summary()
+        if s:
+            parts.append(s)
+    return "\n".join(parts)
+
+
 # ── 失败追踪（请求级）──
 _failed_urls = {}  # url → error_category; 同轮次内相同 URL 不再重试
 _web_fail_count = 0  # 本轮的 web_fetch 总失败次数
@@ -1791,10 +1932,12 @@ def run_agent_thread(history_list: list, api_key: str, model: str, base_url: str
     - 动态 Persona + 智能重试 + Provider 路由
     """
     MAX_RETRIES = 3
+    MAX_RECOVERY_ATTEMPTS = 1  # 恢复协议最多触发 1 次
     MAX_TOOL_CALLS = 6       # 每轮最多工具调用次数，防止死循环
     MAX_TOKENS_PER_TURN = max_tokens  # 单轮 Token 预算上限（用户可配置）
     cumulative_tokens = 0
     total_tool_calls = 0     # 本轮累计工具调用数
+    recovery_attempts = 0    # 恢复协议触发次数
 
     # ── 重置失败追踪 ──
     global _failed_urls, _web_fail_count
@@ -1825,11 +1968,14 @@ def run_agent_thread(history_list: list, api_key: str, model: str, base_url: str
             "content": f"🔄 已切换至专属模式: {persona_labels.get(persona, persona.upper())}",
         })
 
-        # 注入项目记忆摘要
+        # 注入项目记忆摘要 + 死信队列（永久失败记录）
         base_prompt = PERSONA_PROMPTS[persona]
         memory_catalog = _load_memory_catalog()
         if memory_catalog:
             base_prompt += "\n" + memory_catalog
+        dead_letter_hint = _circuit_dead_letter_summary()
+        if dead_letter_hint:
+            base_prompt += "\n" + dead_letter_hint
 
         messages = [{"role": "system", "content": base_prompt}] + history_list
         initial_len = len(messages)
@@ -1976,19 +2122,65 @@ def run_agent_thread(history_list: list, api_key: str, model: str, base_url: str
                         if len(item) >= 5:
                             _last_error_categories.add(item[4]["category"])
                     if retry_count >= MAX_RETRIES:
-                        for item in error_results:
-                            tc_id, fname, fargs, err = item[0], item[1], item[2], item[3]
-                            msg_queue.put({"type": "tool_result", "name": fname, "result": err, "is_error": True})
+                        # ── 反卡死恢复协议（借鉴 agent-never-give-up-mcp）──
+                        # 不是简单放弃，而是引导 agent 反思并换策略
                         categories = set()
+                        failed_urls_list = []
                         for item in error_results:
-                            if len(item) >= 5: categories.add(item[4]["category"])
-                        cat_summary = "、".join(sorted(categories)) if categories else "未知"
-                        msg_queue.put({"type": "error", "content": f"工具调用经过 {MAX_RETRIES} 次智能重试仍然失败。错误类型：{cat_summary}。"})
-                        # ── 补全 tool 响应，确保不出现孤立 tool_calls ──
-                        for item in error_results:
-                            tc_id = item[0]; err = item[3]
+                            tc_id = item[0]; fname = item[1]; fargs = item[2]; err = item[3]
+                            if len(item) >= 5:
+                                categories.add(item[4]["category"])
+                            if fname == "web_fetch" and "url" in (fargs or {}):
+                                failed_urls_list.append(fargs["url"])
+                            msg_queue.put({"type": "tool_result", "name": fname, "result": err, "is_error": True})
                             messages.append({"role": "tool", "tool_call_id": tc_id, "content": f"错误: {err}"})
-                        break
+
+                        cat_summary = "、".join(sorted(categories)) if categories else "未知"
+
+                        # 结构化恢复提示
+                        recovery_lines = [
+                            f"⛔ 你已经尝试了 {MAX_RETRIES} 次工具调用，全部失败。错误类型：{cat_summary}。",
+                            "",
+                            "【恢复协议 — 请严格遵守】",
+                        ]
+                        if failed_urls_list:
+                            recovery_lines.append(
+                                f"1. 以下 URL 已确认不可访问，永久放弃：{', '.join(failed_urls_list[:5])}"
+                            )
+                            recovery_lines.append(
+                                "2. 不要尝试其他 URL 变体或代理，网络/web_fetch 当前不可用"
+                            )
+                        recovery_lines.append(
+                            f"{len(recovery_lines)+1}. 回顾用户的原始需求，思考哪些可以用已有知识和本地工具完成"
+                        )
+                        recovery_lines.append(
+                            f"{len(recovery_lines)+1}. 列出 2-3 个不需要 web_fetch 的替代方案，选最优执行"
+                        )
+                        recovery_lines.append(
+                            f"{len(recovery_lines)+1}. 如果确实无法完成，诚实告知用户并说明原因"
+                        )
+                        recovery_prompt = "\n".join(recovery_lines)
+
+                        msg_queue.put({"type": "error", "content": recovery_prompt})
+
+                        if recovery_attempts < MAX_RECOVERY_ATTEMPTS:
+                            recovery_attempts += 1
+                            msg_queue.put({
+                                "type": "status_update",
+                                "content": f"🔄 反卡死恢复协议已激活 ({recovery_attempts}/{MAX_RECOVERY_ATTEMPTS})",
+                            })
+                            messages.append({
+                                "role": "user",
+                                "content": recovery_prompt,
+                            })
+                            retry_count = 0  # 给一次机会
+                            continue  # 回到工具调用循环
+                        else:
+                            msg_queue.put({
+                                "type": "error",
+                                "content": "已触发恢复协议但依然失败，请用已有知识回复用户。",
+                            })
+                            break
 
                     if retry_count == 1:
                         level_label, level_suffix = "[系统反馈]", "请修正后重新调用工具。"
@@ -2925,5 +3117,6 @@ class ChatWindow:
 # =====================================================================
 
 if __name__ == "__main__":
+    _load_circuit_state()  # 恢复熔断器状态（死信永久记忆）
     app = ChatWindow()
     app.run()
