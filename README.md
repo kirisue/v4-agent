@@ -107,15 +107,16 @@ Shell 执行、文件写入、网页抓取等敏感操作执行前会显示确�
 
 ### 安装
 
+**方式一：下载 EXE（推荐，无需 Python）**
+
+从 [Releases](https://github.com/kirisue/v4-agent/releases) 下载 `v4-agent.exe`，双击运行。
+
+**方式二：从源码运行**
+
 ```bash
-git clone https://github.com/yourname/v4-agent.git
+git clone https://github.com/kirisue/v4-agent.git
 cd v4-agent
 pip install -r requirements.txt
-```
-
-### 运行
-
-```bash
 python v4_agent_gui.py
 ```
 
@@ -128,16 +129,6 @@ python v4_agent_gui.py
 4. 点击保存
 
 配置保存在 `v4_agent_config.json`（已在 `.gitignore` 中排除）。
-
-### CLI 版本
-
-```bash
-python v4_agent.py
-```
-
-精简命令行版，支持多轮对话和 Function Calling。
-
----
 
 ## 快捷键
 
