@@ -52,7 +52,9 @@ def _infer_schema(func: Callable) -> dict:
         return dict(func.TOOL_SCHEMA)
 
     doc = (inspect.getdoc(func) or "").strip()
-    description = doc.split("\n")[0] if doc else func.__name__
+    description = doc.split("\n")[0].strip() if doc else func.__name__
+    if not description:
+        description = func.__name__.replace("_", " ")
 
     schema: dict = {
         "type": "object",
@@ -223,12 +225,12 @@ def _request_permission(tool_name: str, tool_args: dict, msg_queue=None) -> bool
     _permission_events.pop(perm_id, None)
 
     if not responded:
-        msg_queue.put({"type": "system", "content": "⏰ 确认超时，操作已自动拒绝。"})
+        q.put({"type": "system", "content": "⏰ 确认超时，操作已自动拒绝。"})
         return False
 
     if result == "approve_all":
         _auto_approve = True
-        msg_queue.put({"type": "system", "content": "✅ 已开启「同意全部」模式，后续敏感操作将自动放行。"})
+        q.put({"type": "system", "content": "✅ 已开启「同意全部」模式，后续敏感操作将自动放行。"})
         return True
 
     return result == "approve"
@@ -480,6 +482,9 @@ def get_current_weather(city: str) -> str:
 
 @_registry.tool()
 def execute_python_calc(expression: str) -> str:
+    """安全执行数学表达式计算。支持四则运算、幂运算、整除、取余、括号嵌套。
+    :param expression: 数学表达式字符串，如 '3+5*2'
+    """
     try:
         tree = ast.parse(expression, mode="eval")
         result = _safe_eval(tree.body)
@@ -1240,8 +1245,8 @@ def list_memories() -> str:
         except Exception:
             first_line = "(无法读取)"
         mtime = os.path.getmtime(fpath)
-        import datetime
-        dt = datetime.datetime.fromtimestamp(mtime).strftime("%m-%d %H:%M")
+        import datetime as _dt
+        dt = _dt.datetime.fromtimestamp(mtime, tz=_dt.timezone.utc).astimezone().strftime("%m-%d %H:%M")
         lines.append(f"📄 **{name}** ({dt}) — {first_line}")
     return "\n".join(lines)
 
@@ -1473,9 +1478,10 @@ class AgentCore:
                         break
 
                 # 渐进式反馈
-                self._handle_errors(error_results, retry_count, _last_failed_call,
-                                   _error_fix_memory, _last_error_categories)
-                _last_failed_call = self._last_failed_call_cache
+                _last_failed_call = self._handle_errors(
+                    error_results, retry_count, _last_failed_call,
+                    _error_fix_memory, _last_error_categories,
+                )
                 continue
 
             # 成功 → 清理错误状态
@@ -1508,7 +1514,6 @@ class AgentCore:
         self._debate_if_configured(messages, history, streamed_content if hasattr(self, '_last_streamed_content') else "")
 
         self.observer.on_done()
-        return messages
 
     # ── 意图路由 ──────────────────────────────────────────────────
 
@@ -1640,7 +1645,7 @@ class AgentCore:
     def _handle_errors(self, error_results: list, retry_count: int,
                        _last_failed_call, _error_fix_memory: dict,
                        _last_error_categories: set):
-        """渐进式错误反馈（3 级递进）。"""
+        """渐进式错误反馈（3 级递进）。返回最新的 (fname, frozenset(args)) 用于去重检测。"""
         if retry_count == 1:
             lvl, suf = "[系统反馈]", "请修正后重新调用工具。"
         elif retry_count == 2:
@@ -1651,6 +1656,7 @@ class AgentCore:
         status = next((it[4]["status_msg"] for it in error_results if len(it) >= 5), "工具执行失败")
         self.observer.on_status(f"{status} ({retry_count}/{self.max_retries})")
 
+        result = _last_failed_call  # 去重检测用
         for item in error_results:
             tc_id, fname, fargs, err = item[0], item[1], item[2], item[3]
             analysis = item[4] if len(item) >= 5 else None
@@ -1660,14 +1666,14 @@ class AgentCore:
                 dup = ""
                 if _last_failed_call == (fname, frozenset(fargs.items())):
                     dup = " ⚠️ 相同参数重试无效！请修改参数。"
-                _last_failed_call_cache = (fname, frozenset(fargs.items()))
-                self._last_failed_call_cache = _last_failed_call_cache
+                result = (fname, frozenset(fargs.items()))
                 term = " ⚠️ 结构性限制，需换策略。" if analysis.get("is_terminal") else ""
                 learn = ""
                 if analysis["category"] in _error_fix_memory:
                     learn = f" 💡{_error_fix_memory[analysis['category']]}。"
                 feedback = f"{lvl} {analysis['hint']}{dup}{term}{learn} {suf}"
             self.observer.on_tool_result(fname, feedback, is_error=True)
+        return result
 
     # ── 反卡死恢复 ────────────────────────────────────────────────
 
@@ -2393,7 +2399,7 @@ class QueueObserver(AgentObserver):
     def on_debate_review(self, content: str):
         self._q.put({"type": "debate_review", "content": content})
 
-    # Debade 配置透传（AgentCore 通过 getattr 读取）
+    # Debate 配置透传（AgentCore 通过 getattr 读取）
     @property
     def _debate_model(self):
         return self.__debate_model
@@ -2412,14 +2418,10 @@ def run_agent_thread(
     history_list: list, api_key: str, model: str, base_url: str,
     provider_key: str, msg_queue: queue.Queue, max_tokens: int = 32000,
 ):
-    """Agent 后台线程入口（瘦包装，委托给 AgentCore）。
-
-    保持与旧代码的签名兼容，不破坏 ChatWindow 的调用方式。
-    """
+    """Agent 后台线程入口（瘦包装，委托给 AgentCore）。"""
     global _global_msg_queue
-    _global_msg_queue = msg_queue  # 权限确认系统用
+    _global_msg_queue = msg_queue
 
-    # 辩论配置（通过 observer 属性透传）
     debate_model = getattr(msg_queue, 'debate_model', None)
     debate_url = getattr(msg_queue, 'debate_url', None)
 
@@ -2429,7 +2431,22 @@ def run_agent_thread(
         provider_key=provider_key, observer=observer,
         max_tokens=max_tokens,
     )
-    core.run(history_list)
+    try:
+        core.run(history_list)
+    except Exception as e:
+        error_str = str(e)
+        if "401" in error_str or "403" in error_str:
+            error_str = "API Key 无效或无权访问，请检查 Provider 和 Key 后重新保存。"
+        elif "402" in error_str or "insufficient" in error_str.lower() or "quota" in error_str.lower() or "balance" in error_str.lower():
+            error_str = (
+                "💰 账户余额不足或配额已用完，API 拒绝响应。\n\n"
+                "请前往对应平台充值后回复「继续」，或回复「放弃」结束当前任务。\n"
+                f"原始错误: {error_str}"
+            )
+        elif "connection" in error_str.lower() or "timeout" in error_str.lower():
+            error_str = f"网络连接失败: {error_str}"
+        observer.on_error(error_str)
+        observer.on_done()
 
 
 # =====================================================================
